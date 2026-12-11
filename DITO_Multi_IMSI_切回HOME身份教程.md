@@ -1,8 +1,18 @@
 # 通过 PC/SC + 标准 USAT/STK 指令将 Multi-IMSI 漫游卡切回 HOME 身份（以菲律宾 DITO + VoHive2 为例）
 
+> **关联主项目（VoHive2）**：[`iniwex5/vohive-release`](https://github.com/iniwex5/vohive-release)（[Releases 下载页](https://github.com/iniwex5/vohive-release/releases)）  
 > **适用场景**：将支持 Multi-IMSI（多号切换）的海外 eSIM / SIM 卡插入 USB CCID 读卡器配合 VoHive2 使用时，卡片因此前在海外漫游而锁在漫游副 IMSI（例如 Vodafone NL `204-04`），导致 VoHive2 持续卡在 **「正在观察 VoWiFi HOME 身份」 / 「VoWiFi 身份准备失败」**。
 >
 > **核心思路**：不依赖实体手机基带，直接在 Linux / WSL2 中通过 `pcscd` + `pyscard` 发送标准 **3GPP TS 31.111 / ETSI TS 102 223** USAT/STK 指令，唤醒卡内 Applet 并将 `EF_IMSI` 无损切回归属地主身份（例如 DITO `515-66`）。
+
+---
+
+## 〇、前置部署清单（还没装 VoHive2 的看这里）
+
+1. **下载 VoHive2**：从 [`iniwex5/vohive-release/releases`](https://github.com/iniwex5/vohive-release/releases) 下载对应架构的二进制（如 `vohive2-linux-amd64-musl-*-upx`），解压/放到 `~/vohive2/` 并 `chmod +x`。（注意官方首页提示：原 Telegram 群已注销且群名已被抢注，切勿轻信假群链接。）
+2. **直通读卡器（WSL2）**：在 Windows 管理员 PowerShell 中运行 `usbipd list` → `usbipd bind --busid <BUSID>` → `usbipd attach --wsl --busid <BUSID>`，然后在 WSL2 用 `lsusb` 确认读卡器已识别。
+3. **配置 `systemd`（避坑）**：VoHive2 通过 `usbfs` 直连读卡器，与 `pcscd` 互斥。编写 `/etc/systemd/system/vohive2.service` 时**不要**加入 `Wants=pcscd.service`，否则启动 VoHive2 会拉起 `pcscd` 抢占 USB 接口并报 `Resource busy (os error 16)`。
+4. **打开控制台**：启动 `vohive2.service` 后访问 `https://localhost:7575`。若发现 DITO 卡停在「正在观察 VoWiFi HOME 身份」，继续按下面教程操作即可。
 
 ---
 

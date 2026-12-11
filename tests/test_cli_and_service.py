@@ -33,10 +33,23 @@ def test_multiple_readers_requires_explicit_selection(capsys):
     assert payload["final_state"] == "not_attempted"
 
 
-def test_negative_reader_index_rejected():
-    with pytest.raises(SystemExit) as exc:
-        cli_main(["--reader-index", "-1"], get_readers_fn=lambda: [])
-    assert exc.value.code == 2
+def test_negative_reader_index_and_invalid_cli_flags_rejected():
+    for bad_args in [
+        ["--reader-index", "-1"],
+        ["--timeout", "nan"],
+        ["--timeout", "inf"],
+        ["--settle-seconds", "nan"],
+        ["--settle-seconds", "-inf"],
+        ["--inspect", "--dry-run"],
+        ["--list-readers", "--inspect"],
+        ["--reader-index", "0", "--reader-name", "AK9563"],
+        ["--list-readers", "--manage-vohive2"],
+        ["--list-readers", "--reader-index", "0"],
+        ["--list-readers", "--allow-unverified"],
+    ]:
+        with pytest.raises(SystemExit) as exc:
+            cli_main(bad_args, get_readers_fn=lambda: [])
+        assert exc.value.code == 2
 
 
 def test_reader_name_selection_and_masked_json_output(capsys, tmp_path):
@@ -263,3 +276,125 @@ def test_cli_with_manage_vohive2_restores_on_interrupt_and_surfaces_restore_fail
     assert payload_fail["service_restored"] is False
     assert payload_fail["status"] == "service_restore_failed"
     assert "vohive2.service" in payload_fail["service_restore_error"]
+
+
+def test_unreliable_systemd_states_abort_prepare_and_restore_none():
+    for rc_val, state_str in [(3, "failed"), (3, "activating"), (3, "deactivating"), (4, "unknown"), (1, "unknown")]:
+        mutated = []
+
+        def fake_runner(cmd, timeout=10.0, _rc=rc_val, _st=state_str):
+            if cmd[:2] == ["systemctl", "is-active"]:
+                if cmd[2] == "vohive2.service":
+                    return (_rc, _st, "")
+                return (3, "inactive", "")
+            mutated.append(cmd)
+            return (0, "", "")
+
+        coord = VoHiveServiceCoordinator(runner=fake_runner, sleep_fn=lambda _: None)
+        with pytest.raises(ServiceCoordinationError):
+            coord.prepare_for_pcsc()
+        assert mutated == []
+        restored, err = coord.restore()
+        assert restored is None
+        assert err is None
+
+
+def test_original_error_not_overwritten_when_restore_fails(tmp_path, capsys):
+    state = {"vohive2.service": True, "pcscd.service": False, "pcscd.socket": True}
+
+    def fake_runner_fail_restore(cmd, timeout=10.0):
+        if cmd[:2] == ["systemctl", "is-active"]:
+            return (0, "active", "") if state[cmd[2]] else (3, "inactive", "")
+        if cmd[:2] == ["systemctl", "stop"]:
+            state[cmd[2]] = False
+            return (0, "", "")
+        if cmd[:2] == ["systemctl", "start"]:
+            if cmd[2] == "vohive2.service":
+                return (1, "", "vohive2 start refused")
+            state[cmd[2]] = True
+            return (0, "", "")
+        return (0, "", "")
+
+    r = MockReader("Mock Reader", lambda: MockSmartCardConnection(truncate_fetch=True))
+    rc = cli_main(
+        ["--manage-vohive2", "--json"],
+        platform_name="linux",
+        get_readers_fn=lambda: [r],
+        connect_fn=lambda rd: rd.createConnection(),
+        coordinator_factory=lambda: VoHiveServiceCoordinator(runner=fake_runner_fail_restore, sleep_fn=lambda _: None),
+        lock_factory=lambda: OperationLock(str(tmp_path / "origerr.lock")),
+        sleep_fn=lambda _: None,
+    )
+    assert rc == int(ExitCode.PROTOCOL_ERROR)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "protocol_error"
+    assert "truncated" in payload["error"].lower() or "fetch" in payload["error"].lower()
+    assert payload["service_restored"] is False
+    assert "vohive2.service" in payload["service_restore_error"]
+    assert any("Service restore also failed" in w for w in payload["warnings"])
+
+
+def test_cli_mid_workflow_interrupt_preserves_action_record(tmp_path, capsys):
+    state = {"vohive2.service": True, "pcscd.service": False, "pcscd.socket": True}
+
+    def fake_runner_ok(cmd, timeout=10.0):
+        if cmd[:2] == ["systemctl", "is-active"]:
+            return (0, "active", "") if state[cmd[2]] else (3, "inactive", "")
+        if cmd[:2] == ["systemctl", "stop"]:
+            state[cmd[2]] = False
+            return (0, "", "")
+        if cmd[:2] == ["systemctl", "start"]:
+            state[cmd[2]] = True
+            return (0, "", "")
+        return (0, "", "")
+
+    class InterruptConn(MockSmartCardConnection):
+        def transmit(self, apdu):
+            if (apdu[0], apdu[1]) == (0x80, 0xF2):
+                raise KeyboardInterrupt("mid-switch SIGINT")
+            return super().transmit(apdu)
+
+    r = MockReader("Mock Reader", lambda: InterruptConn(initial_imsi="204040000000001"))
+    rc = cli_main(
+        ["--manage-vohive2", "--json"],
+        platform_name="linux",
+        get_readers_fn=lambda: [r],
+        connect_fn=lambda rd: rd.createConnection(),
+        coordinator_factory=lambda: VoHiveServiceCoordinator(runner=fake_runner_ok, sleep_fn=lambda _: None),
+        lock_factory=lambda: OperationLock(str(tmp_path / "midint.lock")),
+        sleep_fn=lambda _: None,
+    )
+    assert rc == int(ExitCode.INTERRUPTED)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["action_performed"] is True
+    assert payload["initial_imsi"] == "20404**********"
+    assert payload["reader"] == "Mock Reader"
+    assert payload["final_imsi"] is None
+    assert payload["final_state"] == "unknown"
+    assert payload["service_restored"] is True
+
+
+def test_operation_lock_covers_inspect_dry_run_and_rejects_symlink(tmp_path, capsys):
+    lock_path = str(tmp_path / "ro_lock.lock")
+    holder = OperationLock(lock_path)
+    holder.acquire()
+    try:
+        r = MockReader("Mock Reader", lambda: MockSmartCardConnection())
+        for flag in ("--inspect", "--dry-run"):
+            rc = cli_main(
+                [flag, "--json"],
+                get_readers_fn=lambda: [r],
+                connect_fn=lambda rd: rd.createConnection(),
+                lock_factory=lambda: OperationLock(lock_path),
+            )
+            assert rc == int(ExitCode.SERVICE_ERROR)
+            assert json.loads(capsys.readouterr().out)["status"] == "lock_conflict"
+    finally:
+        holder.release()
+
+    target = tmp_path / "real.lock"
+    target.write_text("", encoding="utf-8")
+    link = tmp_path / "sym.lock"
+    link.symlink_to(target)
+    with pytest.raises(ServiceCoordinationError, match="symlink"):
+        OperationLock(str(link)).acquire()

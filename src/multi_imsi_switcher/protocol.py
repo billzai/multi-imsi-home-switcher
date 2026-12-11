@@ -27,8 +27,11 @@ from .tlv import (
 )
 
 # Scoped Terminal Profile (20 bytes, strictly per ETSI TS 102 223 §5.2 / 3GPP TS 31.111 §5.2):
-# Note: Only declares capabilities genuinely implemented by this tool.
-# Not yet end-to-end verified on roaming->home hardware switch; requires --allow-unverified.
+# NOTE: This tool is a LIMITED USAT/STK terminal emulator, NOT a full standard handset terminal.
+# - ETSI Byte 4 0x40 shares one bit for Location Info and IMEI; we only answer qual=0x00 (Location Info)
+#   and reject qual=0x01 (IMEI) honestly with Result=0x30.
+# - POLL INTERVAL (0x03) and REFRESH (0x00..0x03) only implement a bounded subset (see handle_proactive).
+# - Not yet end-to-end verified on roaming->home hardware switch; requires --allow-unverified.
 SCOPED_TERMINAL_PROFILE = [
     0x01,  # Byte 1 (Download): b1=Profile download (0x01)
     0x01,  # Byte 2 (Other): b1=Command result (0x01)
@@ -41,6 +44,8 @@ SCOPED_TERMINAL_PROFILE = [
 ]
 
 # Legacy compatibility Terminal Profile verified end-to-end on DITO eSIM (204-04 -> 515-66).
+# Kept strictly for backward compatibility with cards expecting broader legacy profile bits;
+# this tool still acts only as a limited USAT/STK emulator and rejects unimplemented proactive commands (0x30).
 COMPAT_TERMINAL_PROFILE = [
     0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0x00, 0xFF, 0xFF, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
@@ -82,8 +87,10 @@ CASE2_LE_CLA_INS = {
     (0x80, 0xF2),  # STATUS
 }
 
-# REFRESH qualifiers handled via USIM re-selection & EF_IMSI/EF_AD re-read (excludes 0x04 UICC Reset)
-SUPPORTED_REFRESH_QUALS = {0x00, 0x01, 0x02, 0x03, 0x05, 0x06}
+# REFRESH qualifiers acknowledged by re-selecting USIM and re-reading EF_IMSI/EF_AD.
+# Only 0x03 (UICC Reset / USIM IMSI change flow observed on DITO) has hardware verification;
+# 0x04 (UICC Reset), 0x05 (NAA Application Reset), and 0x06 (NAA Session Reset) are rejected (0x30).
+SUPPORTED_REFRESH_QUALS = {0x00, 0x01, 0x02, 0x03}
 
 
 class ProtocolError(RuntimeError):
@@ -488,6 +495,11 @@ def handle_proactive(
         if cmd_type == 0x01:  # REFRESH
             if cmd_qual in SUPPORTED_REFRESH_QUALS:
                 outcome.refresh_seen = True
+                if cmd_qual != 0x03:
+                    outcome.warnings.append(
+                        f"REFRESH qual=0x{cmd_qual:02X} acknowledged via USIM re-select and EF_IMSI/EF_AD re-read only "
+                        "(full file cache invalidation is not implemented; only qual=0x03 is hardware-verified)."
+                    )
                 result_code = 0x00
             else:
                 result_code = 0x30
@@ -498,6 +510,9 @@ def handle_proactive(
             dur = find_first(ctlvs, 0x04)
             if dur is not None:
                 outcome.poll_interval_raw = list(dur)
+                outcome.warnings.append(
+                    "POLL INTERVAL (0x03) acknowledged and recorded; STATUS polling cadence uses fixed --polls/--settle-seconds rather than dynamic baseband timer scheduling."
+                )
                 extra = [0x84, len(dur)] + dur
                 result_code = 0x00
             else:
@@ -642,7 +657,8 @@ def execute_workflow(
             log_fn(f"Initial IMSI: {shown} (PLMN={initial_imsi[:len(target_plmn)]})")
 
         is_prefix_home = initial_imsi.startswith(target_plmn)
-        is_verified_home = is_prefix_home and conf != "mnc_length_mismatch"
+        is_verified_home = is_prefix_home and conf == "confirmed_by_ef_ad"
+        is_prefix_only_home = is_prefix_home and conf == "prefix_only_ambiguous"
 
         # Phase 2: Confirm mode, authorization, card match & idempotency
         if mode == "inspect":
@@ -650,10 +666,14 @@ def execute_workflow(
             result.final_state = "not_attempted"
             result.action_performed = False
             result.imsi_verified = is_verified_home
-            if conf == "mnc_length_mismatch" and is_prefix_home:
+            if is_verified_home:
+                result.status = "inspect_already_home"
+            elif is_prefix_only_home:
+                result.status = "inspect_prefix_matched"
+            elif conf == "mnc_length_mismatch" and is_prefix_home:
                 result.status = "inspect_mnc_mismatch"
             else:
-                result.status = "already_home" if is_verified_home else "inspect_roaming"
+                result.status = "inspect_roaming"
             result.exit_code = ExitCode.SUCCESS
             return result
 
@@ -665,7 +685,21 @@ def execute_workflow(
             result.status = "already_home"
             result.exit_code = ExitCode.SUCCESS
             if log_fn:
-                log_fn("Already on target HOME PLMN; skipping STK state transitions.")
+                log_fn("Already on verified HOME PLMN; skipping STK state transitions.")
+            return result
+
+        if is_prefix_only_home and (card_match or allow_unverified):
+            result.final_imsi = None
+            result.final_state = "prefix_matched"
+            result.action_performed = False
+            result.imsi_verified = False
+            result.status = "prefix_matched"
+            result.exit_code = ExitCode.SUCCESS
+            if log_fn:
+                log_fn(
+                    "IMSI prefix matches target HOME PLMN, but EF_AD is unavailable to verify MNC length; "
+                    "skipping STK state transitions to avoid blind duplicate switching."
+                )
             return result
 
         if mode == "dry-run":
@@ -816,10 +850,15 @@ def execute_workflow(
             result.status = "wrong_target_plmn"
             result.exit_code = ExitCode.WRONG_TARGET_PLMN
             result.error = final_conf_warn
-        elif after_imsi.startswith(target_plmn):
+        elif after_imsi.startswith(target_plmn) and final_conf == "confirmed_by_ef_ad":
             result.imsi_verified = True
             result.final_state = "verified"
             result.status = "success"
+            result.exit_code = ExitCode.SUCCESS
+        elif after_imsi.startswith(target_plmn) and final_conf == "prefix_only_ambiguous":
+            result.imsi_verified = False
+            result.final_state = "prefix_matched"
+            result.status = "prefix_matched"
             result.exit_code = ExitCode.SUCCESS
         elif after_imsi == initial_imsi:
             result.imsi_verified = False
@@ -834,6 +873,14 @@ def execute_workflow(
             result.error = f"IMSI changed to unexpected PLMN {after_imsi[:len(target_plmn)]}, expected {target_plmn}."
         return result
 
+    except KeyboardInterrupt as exc:
+        result.final_imsi = None
+        result.final_state = "unknown"
+        result.imsi_verified = False
+        result.status = "interrupted"
+        result.exit_code = ExitCode.INTERRUPTED
+        result.error = str(exc) or "Interrupted by user."
+        return result
     except SafetyViolationError as exc:
         result.final_imsi = None
         result.final_state = "unknown"

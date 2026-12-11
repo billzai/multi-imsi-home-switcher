@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0-rc2] - 2026-12-11 (Audit Round 3 Final Hardening on `feat/v0.2.0-hardening`)
+
+### Semantics, Reliability & Validation
+- Separated `EF_AD`-verified HOME (`imsi_verified=true`, `final_state="verified"` / `already_home` / `inspect_already_home`) from prefix-only fallback when `EF_AD` is unavailable (`imsi_verified=false`, `final_state="prefix_matched"`, `status="prefix_matched"` / `inspect_prefix_matched`, `plmn_match_confidence="prefix_only_ambiguous"`).
+- Hardened `VoHiveServiceCoordinator._query_active`: refused `failed`, `activating`, `deactivating`, `reloading`, `unknown`, and non-`3` error codes from being treated as `inactive`; aborted `prepare_for_pcsc()` before mutating units if snapshot cannot be established; returned `(None, None)` from `restore()` when no snapshot exists; ensured restore failures append warnings rather than overwriting an earlier non-zero protocol/reader error.
+- Preserved `KeyboardInterrupt` execution metadata (`action_performed`, `initial_imsi`, `iccid`, `reader`, `warnings`, `refresh_seen`) inside `execute_workflow` and `cli_main` with `final_imsi=null` and `final_state="unknown"`.
+- Expanded `OperationLock` (`O_NOFOLLOW`, `fstat` regular-file + UID check) to cover `--inspect`, `--dry-run`, `switch`, and `--manage-vohive2` within the same privilege domain on Linux/WSL2.
+- Clarified limited USAT/STK emulator scope (`SCOPED_TERMINAL_PROFILE` / `COMPAT_TERMINAL_PROFILE`, narrowed `SUPPORTED_REFRESH_QUALS = {0x00..0x03}`, documented bounded `POLL INTERVAL`), labeled `tests/test_hardware_trace_regression.py` accurately as a hybrid simulated regression test (redacted hardware frames + synthetic card files), and added CLI finite-float (`NaN`/`Inf`) and mutually exclusive flag checks (`39` unit tests).
+
 ## [0.2.0-rc] - 2026-12-11 (Audit Round 2 Hardening on `feat/v0.2.0-hardening`)
 
 ### Security & Standards Compliance

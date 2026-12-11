@@ -1,4 +1,13 @@
-"""Regression replay tests using redacted APDU proactive frames captured from DITO eSIM."""
+"""Hybrid simulated regression test replaying redacted DITO proactive frames.
+
+Clearly distinguishes real redacted hardware captures from synthetic test elements:
+- Redacted real hardware captures: USIM_AID, EF_DIR record structure, the five 0xD0
+  proactive frames (SET UP MENU, SET UP EVENT LIST, POLL INTERVAL, PROVIDE LOCAL INFO,
+  REFRESH), and Location Info TLV bytes (`930715F56600010001`).
+- Synthetic / simulated elements: IMSI (`204040000000001` -> `515660000000001`),
+  ICCID (`89636600000000000001`), EF_AD (`00000002`), FCP SELECT stub (`62028200`),
+  and simplified state machine logic inside `HardwareTraceReplayConnection`.
+"""
 
 from mock_scard import encode_iccid, encode_imsi
 from multi_imsi_switcher.carriers import lookup_carrier
@@ -7,8 +16,9 @@ from multi_imsi_switcher.protocol import execute_workflow
 
 
 class HardwareTraceReplayConnection:
-    """Replays the exact proactive D0 frames observed on DITO hardware with synthetic IMSI/ICCID."""
+    """Hybrid simulator replaying real redacted D0 proactive frames with synthetic card files."""
 
+    # Real redacted USIM AID observed in EF_DIR on DITO eSIM
     USIM_AID = bytes.fromhex("A0000000871002FF86FFFF89FFFFFFFF")
 
     # Captured redacted proactive frames from DITO eSIM:
@@ -23,6 +33,7 @@ class HardwareTraceReplayConnection:
     FRAME_REFRESH = list(bytes.fromhex("D009810301010382028182"))
 
     def __init__(self) -> None:
+        # Synthetic IMSI / ICCID (privacy-safe test values, not captured user identifiers)
         self.imsi = "204040000000001"
         self.iccid = "89636600000000000001"
         self.selected = None

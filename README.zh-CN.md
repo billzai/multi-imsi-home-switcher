@@ -9,8 +9,8 @@
 
 ## 适用范围、安全边界与已知限制
 
-- **平台支持**：面向 **Linux / WSL2**（`pcscd` + `python3-pyscard`）。`--manage-vohive2` **仅支持 Linux systemd**；非 Linux 平台可正常查看 `--help` / `--version` 及运行离线测试，并会拒绝执行 `--manage-vohive2`。
-- **工具行为**：仅执行只读 USIM 文件操作（`3F00`、`2F00`、`2FE2` `EF_ICCID`、`6F07` `EF_IMSI`、`6FAD` `EF_AD`、USIM AID）以及标准 **3GPP TS 31.111 / ETSI TS 102 223** USAT/STK 指令（`TERMINAL PROFILE`、`ENVELOPE 0xD6 Location Status`、`STATUS`、`FETCH`、`TERMINAL RESPONSE`）。**不直接写入 `EF_IMSI`，也不执行任何 eSIM Profile 管理操作**。
+- **平台支持与并发锁**：面向 **Linux / WSL2**（`pcscd` + `python3-pyscard`）。`--manage-vohive2` **仅支持 Linux systemd**；非 Linux 平台可正常查看 `--help` / `--version` 并拒绝 `--manage-vohive2`。在 Linux/WSL2 下，`OperationLock`（POSIX `fcntl.flock`）覆盖 `--inspect`、`--dry-run`、`switch` 与 `--manage-vohive2` 的同权限域互斥（root 使用 `/run/lock/...`，普通用户使用 `$XDG_RUNTIME_DIR` 或按 UID 隔离的临时锁文件，不支持 root 与普通用户跨权限共用同一锁）。
+- **工具行为（有限 USAT/STK 终端模拟器）**：仅执行只读 USIM 文件操作（`3F00`、`2F00`、`2FE2` `EF_ICCID`、`6F07` `EF_IMSI`、`6FAD` `EF_AD`、USIM AID）以及有限子集的 **3GPP TS 31.111 / ETSI TS 102 223** USAT/STK 指令（`TERMINAL PROFILE`、`ENVELOPE 0xD6 Location Status`、`STATUS`、`FETCH`、`TERMINAL RESPONSE`）。本工具**不实现完整手机终端标准能力**：`POLL INTERVAL (0x03)` 仅回执记录而不动态调度底层轮询时钟；`REFRESH` 仅以 USIM 重选+重读 `EF_IMSI`/`EF_AD` 响应 `0x00`–`0x03`（其中仅 `0x03` 经真卡实测，`0x04`–`0x06` 均以 `0x30` 拒绝）；`PROVIDE LOCAL INFORMATION` 拒绝 IMEI 等非 `0x00` 查询（`0x30`）；未知指令一律回 `0x30`。**不直接写入 `EF_IMSI`，也不执行任何 eSIM Profile 管理操作**。
 - **安全边界（不做过度承诺）**：
   - 所有出站 APDU 经默认拒绝校验器（`src/multi_imsi_switcher/safety.py`）过滤，拦截 ISD-R（`A0000005591010...`）、`0xD3` 菜单选择、`0xD7` 定时器事件及未授权 FID/CLA-INS。
   - SIM 卡内 Applet 为厂商私有实现，任何软件工具都无法保证对未知卡片“绝对零风险”；工具在切换前会核对 `EF_ICCID` 与 `EF_IMSI`，非目标已验证卡片或未验证运营商/Profile 默认只读，需显式 `--allow-unverified` 才允许执行切换。
@@ -41,11 +41,10 @@
    - 先运行 `sudo python3 switch_home_imsi.py --list-readers` 与 `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --inspect --json`（如 VoHive2 正在运行，需经我确认或使用 `--manage-vohive2`）。
    - 注意：`--inspect` 或 `--dry-run` 返回 `exit_code=0` 仅代表只读检查成功（`action_performed: false`、`final_imsi: null`），**不代表**已完成 HOME 身份恢复。
    - 若检测到多个读卡器或 `card_match == false`，立即停下来向我确认，不要盲目切卡。
-   - 若 `status == "already_home"` 且 `imsi_verified == true`，直接安全退出并恢复服务，不发任何 STK 指令。
+   - 若 `status` 为 `inspect_already_home`、`already_home` 或 `prefix_matched`（`action_performed: false`），直接停止切卡并恢复服务，不发任何 STK 指令（注意仅 `imsi_verified == true` 代表含 `EF_AD` 的完全校验，`prefix_matched` 需如实提示缺失 `EF_AD` 限制）。仅当处于漫游态时继续：
 3. **执行切换与校验结果**：
    - 运行 `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json`（若为未验证运营商、非 DITO 卡或 `scoped` Profile，必须先经我明确确认再加 `--allow-unverified`）。
-   - 必须检查 JSON 中 `exit_code == 0`、`action_performed == true`、`final_state == "verified"`、`imsi_verified == true` 且 **`final_plmn == "51566"`**（默认保持 IMSI/ICCID 脱敏，不要传 `--show-raw-imsi`）。
-   - 若发生异常、`exit_code != 0` 或 `final_state == "unknown"`（此时 `final_imsi` 为 `null`），立即如实报告失败，切勿假定成功。
+   - 必须检查 JSON 中 `exit_code == 0`、`action_performed == true`、`final_state == "verified"`、`imsi_verified == true` 且 **`final_plmn == "51566"`**（若为 `prefix_matched`、`exit_code != 0` 或 `final_state == "unknown"`，须如实报告；默认保持 IMSI/ICCID 脱敏，不要传 `--show-raw-imsi`）。
 4. **恢复 VoHive2 并分别汇报状态**：
    - 若启用了 `--manage-vohive2`，必须确认 JSON 中 `service_restored == true`（内部会核对 `vohive2.service`、`pcscd.service`、`pcscd.socket` 全部回到原始状态）；如为 `false` 必须如实报告 `service_restore_error`。
    - 分别汇报「SIM HOME IMSI 恢复结果」与「VoHive2 服务 / VoWiFi 注册状态」（两者不可混为一谈）。
@@ -92,4 +91,4 @@ sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile scoped --
 - [`COMPATIBILITY.md`](./COMPATIBILITY.md) — 运营商与 Terminal Profile 兼容性矩阵
 - [`SECURITY.md`](./SECURITY.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) / [`CHANGELOG.md`](./CHANGELOG.md)
 - [`LICENSE`](./LICENSE) — MIT 许可证（待仓库所有者在合入 `main` 发布 `v0.2.0` 前最终确认）
-- `tests/` — 32 项 Mock PC/SC 与硬件轨迹回归测试（`pytest -v`）
+- `tests/` — 39 项 Mock PC/SC 与混合模拟硬件帧回归测试（`pytest -v`；CI 仅验证模拟环境，不代表实体 SIM 卡测试）

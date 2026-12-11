@@ -3,6 +3,7 @@
 import argparse
 import gc
 import json
+import math
 import signal
 import sys
 from typing import Callable
@@ -64,11 +65,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--mcc", default="515", help="Target HOME MCC (3 digits, default: 515)")
     parser.add_argument("--mnc", default="66", help="Target HOME MNC (2 or 3 digits, default: 66)")
-    parser.add_argument("--list-readers", action="store_true", help="List available PC/SC readers and exit")
-    parser.add_argument("--reader-index", type=int, default=None, help="Explicit PC/SC reader index (>= 0)")
-    parser.add_argument("--reader-name", default=None, help="Select PC/SC reader by case-insensitive substring")
-    parser.add_argument("--inspect", action="store_true", help="Read-only check of EF_ICCID/EF_IMSI/EF_AD without STK commands")
-    parser.add_argument("--dry-run", action="store_true", help="Preview switch plan without sending STK state changes")
+
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--list-readers", action="store_true", help="List available PC/SC readers and exit")
+    mode_group.add_argument(
+        "--inspect", action="store_true", help="Read-only check of EF_ICCID/EF_IMSI/EF_AD without STK commands"
+    )
+    mode_group.add_argument("--dry-run", action="store_true", help="Preview switch plan without sending STK state changes")
+
+    reader_group = parser.add_mutually_exclusive_group()
+    reader_group.add_argument("--reader-index", type=int, default=None, help="Explicit PC/SC reader index (>= 0)")
+    reader_group.add_argument("--reader-name", default=None, help="Select PC/SC reader by case-insensitive substring")
+
     parser.add_argument(
         "--allow-unverified",
         action="store_true",
@@ -120,10 +128,19 @@ def main(
         parser.error("--reader-index must be >= 0")
     if not (1 <= args.polls <= 10):
         parser.error("--polls must be between 1 and 10")
-    if args.timeout <= 0:
-        parser.error("--timeout must be > 0")
-    if args.settle_seconds < 0:
-        parser.error("--settle-seconds must be >= 0")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be a finite number > 0")
+    if not math.isfinite(args.settle_seconds) or args.settle_seconds < 0:
+        parser.error("--settle-seconds must be a finite number >= 0")
+    if args.list_readers and (
+        args.manage_vohive2
+        or args.reader_index is not None
+        or args.reader_name is not None
+        or args.allow_unverified
+    ):
+        parser.error(
+            "--list-readers cannot be combined with --manage-vohive2, --reader-index, --reader-name, or --allow-unverified"
+        )
 
     active_platform = platform_name or sys.platform
     get_readers = get_readers_fn or _default_get_readers
@@ -212,7 +229,7 @@ def main(
                 print(f"ERROR: {msg}", file=sys.stderr)
             return int(ExitCode.USAGE_ERROR)
 
-    need_lock = (mode == "switch") or (args.manage_vohive2 and not args.list_readers)
+    need_lock = not args.list_readers
     op_lock = None
     coordinator = None
     prev_sigint = None
@@ -372,21 +389,29 @@ def main(
                         result = execute_workflow(**kwargs)
                         exit_code = int(result.exit_code)
 
-    except KeyboardInterrupt:
-        result = SwitchResult(
-            version=__version__,
-            reader=result.reader if result else "",
-            target_plmn=carrier.plmn,
-            carrier_name=carrier.name,
-            carrier_verified=carrier.verified,
-            terminal_profile_mode=args.terminal_profile,
-            terminal_profile_verified=tp_verified,
-            mode=mode,
-            status="interrupted",
-            exit_code=ExitCode.INTERRUPTED,
-            final_state="unknown",
-            error="Interrupted by user.",
-        )
+    except KeyboardInterrupt as exc:
+        if result is not None:
+            result.final_imsi = None
+            result.final_state = "unknown"
+            result.imsi_verified = False
+            result.status = "interrupted"
+            result.exit_code = ExitCode.INTERRUPTED
+            result.error = str(exc) or "Interrupted by user."
+        else:
+            result = SwitchResult(
+                version=__version__,
+                reader=str(chosen) if chosen is not None else "",
+                target_plmn=carrier.plmn,
+                carrier_name=carrier.name,
+                carrier_verified=carrier.verified,
+                terminal_profile_mode=args.terminal_profile,
+                terminal_profile_verified=tp_verified,
+                mode=mode,
+                status="interrupted",
+                exit_code=ExitCode.INTERRUPTED,
+                final_state="unknown",
+                error=str(exc) or "Interrupted by user.",
+            )
         exit_code = int(ExitCode.INTERRUPTED)
     finally:
         # Release pyscard connection/context references before stopping pcscd.service
@@ -400,13 +425,18 @@ def main(
             if result is not None:
                 result.service_restored = restored
                 result.service_restore_error = restore_err
-                if not restored:
+                if restored is False:
                     if exit_code == int(ExitCode.SUCCESS):
                         result.status = "service_restore_failed"
                         result.exit_code = ExitCode.SERVICE_ERROR
                         exit_code = int(ExitCode.SERVICE_ERROR)
-                    if restore_err:
-                        result.error = f"{result.error}; {restore_err}" if result.error else restore_err
+                        if restore_err:
+                            result.error = restore_err
+                    else:
+                        if restore_err:
+                            warn = f"Service restore also failed: {restore_err}"
+                            if warn not in result.warnings:
+                                result.warnings.append(warn)
         if op_lock is not None:
             op_lock.release()
         if prev_sigint is not None:
@@ -428,5 +458,7 @@ def main(
                 print(f"ERROR [{result.status}]: {result.error}", file=sys.stderr)
             else:
                 log(f"Result: {result.status.upper()} (exit_code={exit_code})")
+            if result.service_restored is False and result.service_restore_error:
+                print(f"ERROR [service_restore]: {result.service_restore_error}", file=sys.stderr)
 
     return exit_code

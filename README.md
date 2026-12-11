@@ -9,8 +9,8 @@
 
 ## Scope, Guarantees & Limitations
 
-- **Supported Platforms**: Designed for **Linux / WSL2** (`pcscd` + `python3-pyscard`). `--manage-vohive2` is strictly **Linux systemd only**. Non-Linux platforms can run `--help` / `--version` and offline tests cleanly, and reject `--manage-vohive2`.
-- **What It Does**: Sends read-only USIM file selects/reads (`3F00`, `2F00`, `2FE2` `EF_ICCID`, `6F07` `EF_IMSI`, `6FAD` `EF_AD`, USIM AID) and standard **3GPP TS 31.111 / ETSI TS 102 223** USAT/STK APDUs (`TERMINAL PROFILE`, `ENVELOPE 0xD6 Location Status`, `STATUS`, `FETCH`, `TERMINAL RESPONSE`) so the card's own applet switches `EF_IMSI` back to its HOME PLMN. It **does not** directly write `EF_IMSI` or perform any eSIM profile management.
+- **Supported Platforms & Locking**: Designed for **Linux / WSL2** (`pcscd` + `python3-pyscard`). `--manage-vohive2` is strictly **Linux systemd only**. Non-Linux platforms can run `--help` / `--version` cleanly and reject `--manage-vohive2`. On Linux/WSL2, `OperationLock` (`fcntl.flock`) protects `--inspect`, `--dry-run`, `switch`, and `--manage-vohive2` within the same privilege domain (root `/run/lock/...` vs per-user `$XDG_RUNTIME_DIR`/per-UID lock; root vs non-root do not share one lock file).
+- **What It Does (Limited USAT/STK Terminal Emulator)**: Sends read-only USIM file selects/reads (`3F00`, `2F00`, `2FE2` `EF_ICCID`, `6F07` `EF_IMSI`, `6FAD` `EF_AD`, USIM AID) and a bounded subset of **3GPP TS 31.111 / ETSI TS 102 223** USAT/STK APDUs (`TERMINAL PROFILE`, `ENVELOPE 0xD6 Location Status`, `STATUS`, `FETCH`, `TERMINAL RESPONSE`). It is **not** a full standard handset terminal: `POLL INTERVAL (0x03)` is acknowledged/recorded without dynamic timer rescheduling, `REFRESH` only acknowledges `0x00`–`0x03` via USIM re-select/`EF_IMSI` re-read (only `0x03` is hardware-verified; `0x04`–`0x06` are rejected with `0x30`), `PROVIDE LOCAL INFORMATION` rejects IMEI/non-`0x00` qualifiers with `0x30`, and unimplemented commands reject with `0x30`. It **does not** directly write `EF_IMSI` or perform any eSIM profile management.
 - **Safety Boundaries (and What We Do Not Overclaim)**:
   - Outbound APDUs pass through a default-deny structural/semantic validator (`src/multi_imsi_switcher/safety.py`) that blocks ISD-R (`A0000005591010...`), `0xD3` menu selection, `0xD7` timer expiration, and non-allowlisted FIDs/CLA-INS.
   - Because smartcards execute proprietary applets internally, no software tool can promise "zero hardware risk across all cards"; read `--inspect` first, and unverified carriers or card mismatches are blocked from switching unless `--allow-unverified` is explicitly passed.
@@ -42,10 +42,10 @@ Steps:
 3. Run read-only inspection first:
    `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --inspect --json`
    Note: exit_code=0 on `--inspect` or `--dry-run` only means read-only execution succeeded (`action_performed: false`, `final_imsi: null`); it does NOT mean HOME recovery occurred.
-4. If `status == "already_home"` and `imsi_verified == true`, stop without switching. Otherwise run:
+4. If `status` is `inspect_already_home`, `already_home`, or `prefix_matched` (`action_performed: false`), stop without switching (only treat `imsi_verified == true` as `EF_AD`-verified; report `prefix_matched` with its missing-`EF_AD` caveat). Otherwise run:
    `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json`
    (Only pass `--allow-unverified` if I explicitly approve testing an unverified carrier, mismatched card, or `scoped` profile.)
-5. Verify JSON output has `exit_code == 0`, `action_performed == true`, `final_state == "verified"`, `imsi_verified == true`, and `final_plmn == "51566"`. Keep `final_imsi` masked.
+5. Verify JSON output has `exit_code == 0`, `action_performed == true`, `final_state == "verified"`, `imsi_verified == true`, and `final_plmn == "51566"` (or report `prefix_matched` / failure / `unknown` accurately). Keep `final_imsi` masked.
 6. If services were stopped/restarted, verify `service_restored == true` (`vohive2.service` active, `pcscd.service` inactive) and report SIM recovery status and VoHive2/VoWiFi status separately.
 ```
 
@@ -96,4 +96,4 @@ sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile scoped --
 - [`COMPATIBILITY.md`](./COMPATIBILITY.md) — 运营商及 Terminal Profile 实测兼容性矩阵
 - [`SECURITY.md`](./SECURITY.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) / [`CHANGELOG.md`](./CHANGELOG.md)
 - [`LICENSE`](./LICENSE) — MIT License (awaiting final owner review before `v0.2.0` release merge)
-- `tests/` — 32 Mock PC/SC & hardware-trace replay unit tests (`pytest -v`)
+- `tests/` — 39 Mock PC/SC & hybrid simulated hardware-frame replay tests (`pytest -v`; CI passes against mocks, not physical SIMs)

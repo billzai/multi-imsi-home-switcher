@@ -1,7 +1,8 @@
-"""Optional, safe systemd service coordinator and cross-platform advisory locking."""
+"""Optional, safe systemd service coordinator and Linux/WSL2 advisory locking."""
 
 from dataclasses import dataclass
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,12 @@ class ServiceSnapshot:
 
 
 def default_lock_path() -> str:
-    """Choose a safe per-user or system runtime lock path."""
+    """Choose a safe per-privilege-domain lock path on Linux/WSL2.
+
+    Note: root uses /run/lock/..., while non-root users use $XDG_RUNTIME_DIR or a per-UID
+    path in tempdir. Lock coordination applies within the same privilege domain (root vs non-root
+    invocations do not share one lock file due to fs.protected_regular sticky-dir limits).
+    """
     if hasattr(os, "geteuid") and os.geteuid() == 0 and os.path.isdir("/run/lock"):
         return "/run/lock/multi-imsi-home-switcher.lock"
     xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
@@ -37,7 +43,11 @@ def default_lock_path() -> str:
 
 
 class OperationLock:
-    """Non-blocking advisory file lock protecting smartcard state-changing operations."""
+    """Non-blocking POSIX fcntl advisory file lock protecting smartcard operations.
+
+    Supported on Linux/WSL2 for inspect, dry-run, switch, and --manage-vohive2 within the
+    same privilege domain; non-POSIX platforms without fcntl do not enforce advisory locking.
+    """
 
     def __init__(self, lock_path: str | None = None) -> None:
         self.lock_path = lock_path or default_lock_path()
@@ -51,6 +61,21 @@ class OperationLock:
             fd = os.open(self.lock_path, flags, 0o600)
         except OSError as exc:
             raise ServiceCoordinationError(f"Cannot open lock file {self.lock_path}: {exc}") from exc
+
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            os.close(fd)
+            raise ServiceCoordinationError(f"Cannot stat lock file {self.lock_path}: {exc}") from exc
+
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise ServiceCoordinationError(f"Lock path is not a regular file: {self.lock_path}")
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            os.close(fd)
+            raise ServiceCoordinationError(
+                f"Lock file {self.lock_path} is owned by uid {st.st_uid}, expected {os.geteuid()}."
+            )
 
         if fcntl is not None:
             try:
@@ -122,18 +147,20 @@ class VoHiveServiceCoordinator:
         cmd = (["sudo"] if self._use_sudo else []) + ["systemctl", *args]
         return self._run_cmd(cmd)
 
-    def _query_active(self, unit: str) -> tuple[bool, str | None]:
+    def _query_active(self, unit: str) -> tuple[bool | None, str | None]:
         rc, out, err = self._run_cmd(["systemctl", "is-active", unit])
         state = out.strip()
         if rc == 124:
-            return False, f"query_timeout({unit}): {err}"
+            return None, f"query_timeout({unit}): {err}"
         if rc in (126, 127):
-            return False, f"query_unavailable({unit}): {err}"
+            return None, f"query_unavailable({unit}): {err}"
         if state == "active" and rc == 0:
             return True, None
-        if state in ("inactive", "dead", "failed", "activating", "deactivating", "unknown") or rc in (1, 3, 4):
+        if state == "inactive" and rc == 3:
             return False, None
-        return False, f"query_error({unit}, rc={rc}, out={state!r}): {err}"
+        if state in ("failed", "activating", "deactivating", "reloading", "unknown"):
+            return None, f"unreliable_unit_state({unit}, rc={rc}, state={state!r}): {err}"
+        return None, f"query_error({unit}, rc={rc}, state={state!r}): {err}"
 
     def prepare_for_pcsc(self) -> ServiceSnapshot:
         """Record original unit states, stop vohive2 if active, and ensure pcscd is active."""
@@ -143,10 +170,13 @@ class VoHiveServiceCoordinator:
         v_act, v_err = self._query_active("vohive2.service")
         p_act, p_err = self._query_active("pcscd.service")
         s_act, s_err = self._query_active("pcscd.socket")
-        for err in (v_err, p_err, s_err):
+        for err, val in ((v_err, v_act), (p_err, p_act), (s_err, s_act)):
             if err is not None:
                 raise ServiceCoordinationError(err)
+            if val is None:
+                raise ServiceCoordinationError("Unable to establish reliable systemd unit snapshot.")
 
+        assert v_act is not None and p_act is not None and s_act is not None
         snap = ServiceSnapshot(
             vohive2_active=v_act,
             pcscd_service_active=p_act,
@@ -170,8 +200,8 @@ class VoHiveServiceCoordinator:
 
     def _reconcile_unit(self, unit: str, desired_active: bool, errors: list[str]) -> None:
         cur, q_err = self._query_active(unit)
-        if q_err is not None:
-            errors.append(q_err)
+        if q_err is not None or cur is None:
+            errors.append(q_err or f"unreliable_unit_state({unit})")
             return
         if cur == desired_active:
             return
@@ -180,12 +210,12 @@ class VoHiveServiceCoordinator:
         if rc != 0:
             errors.append(f"{action} {unit} failed (rc={rc}): {err}")
 
-    def restore(self) -> tuple[bool, str | None]:
+    def restore(self) -> tuple[bool | None, str | None]:
         """Restore original state of vohive2.service, pcscd.service, and pcscd.socket and verify all three."""
         if self.snapshot is None:
-            self.restored = True
+            self.restored = None
             self.restore_error = None
-            return True, None
+            return None, None
 
         snap = self.snapshot
         errors: list[str] = []

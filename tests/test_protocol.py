@@ -138,7 +138,7 @@ def test_mnc_2_vs_3_digit_ambiguity_and_mismatch():
     assert res_mismatch.plmn_match_confidence == "mnc_length_mismatch"
     assert res_mismatch.imsi_verified is False
 
-    # Missing EF_AD -> prefix-only warning emitted
+    # Missing EF_AD -> prefix_matched only (must NOT claim verified HOME / imsi_verified=True)
     conn_no_ad = MockSmartCardConnection(
         initial_imsi="204040000000001",
         target_after_switch="515660000000001",
@@ -153,8 +153,50 @@ def test_mnc_2_vs_3_digit_ambiguity_and_mismatch():
         sleep_fn=lambda _: None,
     )
     assert res_no_ad.exit_code == ExitCode.SUCCESS
+    assert res_no_ad.status == "prefix_matched"
+    assert res_no_ad.final_state == "prefix_matched"
+    assert res_no_ad.action_performed is True
+    assert res_no_ad.imsi_verified is False
+    assert res_no_ad.final_imsi == "515660000000001"
     assert res_no_ad.plmn_match_confidence == "prefix_only_ambiguous"
     assert any("EF_AD MNC length unavailable" in w for w in res_no_ad.warnings)
+
+
+def test_inspect_and_prefix_matched_idempotency():
+    # inspect with verified EF_AD HOME -> inspect_already_home + imsi_verified=True + not_attempted
+    conn_home = MockSmartCardConnection(initial_imsi="515660000000001", ef_ad_mnc_length=2)
+    res_home = execute_workflow(
+        conn=conn_home, reader_name="Mock", carrier=lookup_carrier("515", "66"), version="0.2.0", mode="inspect"
+    )
+    assert res_home.exit_code == ExitCode.SUCCESS
+    assert res_home.status == "inspect_already_home"
+    assert res_home.final_state == "not_attempted"
+    assert res_home.action_performed is False
+    assert res_home.final_imsi is None
+    assert res_home.imsi_verified is True
+
+    # inspect without EF_AD -> inspect_prefix_matched + imsi_verified=False
+    conn_no_ad = MockSmartCardConnection(initial_imsi="515660000000001", ef_ad_mnc_length=None)
+    res_insp_no_ad = execute_workflow(
+        conn=conn_no_ad, reader_name="Mock", carrier=lookup_carrier("515", "66"), version="0.2.0", mode="inspect"
+    )
+    assert res_insp_no_ad.exit_code == ExitCode.SUCCESS
+    assert res_insp_no_ad.status == "inspect_prefix_matched"
+    assert res_insp_no_ad.final_state == "not_attempted"
+    assert res_insp_no_ad.imsi_verified is False
+    assert res_insp_no_ad.plmn_match_confidence == "prefix_only_ambiguous"
+
+    # switch when already prefix-matched without EF_AD -> idempotent skip (no STK APDUs), status=prefix_matched
+    conn_sw_no_ad = MockSmartCardConnection(initial_imsi="515660000000001", ef_ad_mnc_length=None)
+    res_sw_no_ad = execute_workflow(
+        conn=conn_sw_no_ad, reader_name="Mock", carrier=lookup_carrier("515", "66"), version="0.2.0", mode="switch"
+    )
+    assert res_sw_no_ad.exit_code == ExitCode.SUCCESS
+    assert res_sw_no_ad.status == "prefix_matched"
+    assert res_sw_no_ad.final_state == "prefix_matched"
+    assert res_sw_no_ad.action_performed is False
+    assert res_sw_no_ad.imsi_verified is False
+    assert all(apdu[0] == 0x00 for apdu in conn_sw_no_ad.tx_log)
 
 
 def test_imsi_unchanged_and_wrong_target_plmn_exit_codes():
@@ -281,3 +323,65 @@ def test_etsi_ts_102_223_scoped_terminal_profile_bits():
     assert SCOPED_TERMINAL_PROFILE[4] == 0x11
     # Bytes 6-20: all 0x00
     assert all(b == 0x00 for b in SCOPED_TERMINAL_PROFILE[5:])
+
+
+def test_keyboard_interrupt_preserves_workflow_record():
+    class InterruptOnStatusConn(MockSmartCardConnection):
+        def transmit(self, apdu):
+            if (apdu[0], apdu[1]) == (0x80, 0x10):
+                self._pending_proactive.append([0xD0, 0x0D, 0x81, 0x03, 0x01, 0x03, 0x00, 0x82, 0x02, 0x81, 0x82, 0x04, 0x02, 0x01, 0x10])
+                sw1, sw2 = self._next_sw()
+                self.terminal_profile_bytes = list(apdu[5:])
+                return [], sw1, sw2
+            if (apdu[0], apdu[1]) == (0x80, 0xF2):
+                raise KeyboardInterrupt("Ctrl+C during STATUS poll")
+            return super().transmit(apdu)
+
+    conn = InterruptOnStatusConn(initial_imsi="204040000000001", iccid="89636600000000000001")
+    res = execute_workflow(
+        conn=conn,
+        reader_name="Mock Reader",
+        carrier=lookup_carrier("515", "66"),
+        version="0.2.0",
+        mode="switch",
+        sleep_fn=lambda _: None,
+    )
+    assert res.exit_code == ExitCode.INTERRUPTED
+    assert res.status == "interrupted"
+    assert res.action_performed is True
+    assert res.initial_imsi == "204040000000001"
+    assert res.iccid == "89636600000000000001"
+    assert res.reader == "Mock Reader"
+    assert res.final_imsi is None
+    assert res.final_state == "unknown"
+    assert res.imsi_verified is False
+    assert any("POLL INTERVAL" in w for w in res.warnings)
+    assert conn.disconnected_called is True
+
+
+def test_refresh_05_06_rejected_and_poll_interval_warns():
+    class Refresh0506AndPollConn(MockSmartCardConnection):
+        def _queue_initial_proactive(self):
+            self._pending_proactive.extend(
+                [
+                    [0xD0, 0x0D, 0x81, 0x03, 0x01, 0x03, 0x00, 0x82, 0x02, 0x81, 0x82, 0x04, 0x02, 0x01, 0x10],
+                    [0xD0, 0x09, 0x81, 0x03, 0x01, 0x01, 0x05, 0x82, 0x02, 0x81, 0x82],
+                    [0xD0, 0x09, 0x81, 0x03, 0x01, 0x01, 0x06, 0x82, 0x02, 0x81, 0x82],
+                ]
+            )
+
+    conn = Refresh0506AndPollConn(initial_imsi="204040000000001", switch_on_refresh=False)
+    res = execute_workflow(
+        conn=conn,
+        reader_name="Mock Reader",
+        carrier=lookup_carrier("515", "66"),
+        version="0.2.0",
+        mode="switch",
+        sleep_fn=lambda _: None,
+    )
+    assert (0x03, 0x00) in conn.tr_results
+    assert (0x01, 0x30) in conn.tr_results
+    assert "0x01:qual=0x05" in res.unsupported_commands
+    assert "0x01:qual=0x06" in res.unsupported_commands
+    assert res.refresh_seen is False
+    assert any("POLL INTERVAL" in w for w in res.warnings)

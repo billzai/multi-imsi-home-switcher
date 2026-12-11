@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-12-11
+
+### Released
+- Confirmed **MIT License** by repository owner (`LICENSE`) and promoted `0.2.0rc2` to `0.2.0` after real-environment DITO eSIM acceptance (`--manage-vohive2 --inspect` -> `inspect_already_home`, `EF_ICCID` + `EF_AD` + `confirmed_by_ef_ad`, idempotent `already_home`, 3-unit systemd restoration, and confirmed live VoHive2 VoWiFi re-registration; end-to-end `compat` roaming->home switch verified on earlier prototype and deferred on `0.2.0` until next natural roaming occurrence).
+- Includes all v0.2.0 safety, protocol, systemd service coordination, signal-safe cleanup, AI Agent (`AGENTS.md`), and CI packaging hardening (`41` automated Mock PC/SC & hybrid trace replay unit tests).
+
 ## [0.2.0rc2] - 2026-12-11 (Round 4 Release Finalization on `feat/v0.2.0-hardening`)
 
 - Unified PEP 440 pre-release version string to `0.2.0rc2` across `pyproject.toml`, `__init__.py`, CLI `--version`, and `CHANGELOG.md`.

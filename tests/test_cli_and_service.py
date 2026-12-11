@@ -139,7 +139,9 @@ def test_non_linux_rejects_manage_vohive2_but_allows_help(capsys):
     with pytest.raises(SystemExit) as exc:
         cli_main(["--version"])
     assert exc.value.code == 0
-    assert "0.2.0rc2" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "0.2.0" in out
+    assert "rc" not in out
 
 
 def test_concurrent_operation_lock_conflict(tmp_path, capsys):

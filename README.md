@@ -97,5 +97,5 @@ sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile scoped --
 - [`AGENTS.md`](./AGENTS.md) — AI Agent 执行规范与 JSON/退出码说明
 - [`COMPATIBILITY.md`](./COMPATIBILITY.md) — 运营商及 Terminal Profile 实测兼容性矩阵
 - [`SECURITY.md`](./SECURITY.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) / [`CHANGELOG.md`](./CHANGELOG.md)
-- [`LICENSE`](./LICENSE) — MIT License (awaiting final owner review before `v0.2.0` release merge)
+- [`LICENSE`](./LICENSE) — MIT License
 - `tests/` — 41 Mock PC/SC & hybrid simulated hardware-frame replay tests (`pytest -v`; CI passes against mocks, not physical SIMs)

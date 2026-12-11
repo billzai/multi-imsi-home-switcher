@@ -93,5 +93,5 @@ sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile scoped --
 - [`AGENTS.md`](./AGENTS.md) — AI Agent 执行规范与退出码/JSON 字段定义
 - [`COMPATIBILITY.md`](./COMPATIBILITY.md) — 运营商与 Terminal Profile 兼容性矩阵
 - [`SECURITY.md`](./SECURITY.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) / [`CHANGELOG.md`](./CHANGELOG.md)
-- [`LICENSE`](./LICENSE) — MIT 许可证（待仓库所有者在合入 `main` 发布 `v0.2.0` 前最终确认）
+- [`LICENSE`](./LICENSE) — MIT 许可证
 - `tests/` — 41 项 Mock PC/SC 与混合模拟硬件帧回归测试（`pytest -v`；CI 仅验证模拟环境，不代表实体 SIM 卡测试）

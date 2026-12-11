@@ -17,20 +17,22 @@
 
 ---
 
-## Hardware Verification History vs. Current Release Candidate (`0.2.0rc2`)
+## Hardware Verification History vs. `v0.2.0`
 
-- **Historical Hardware Baseline (earlier prototype & Round 1 commit `75b6ef1` on `feat/v0.2.0-hardening`)**:
-  - **Host OS**: WSL2 (Ubuntu 24.04)
-  - **Reader**: Generic EMV Smartcard Reader (`Alcor Link AK9563`) via `usbipd`
+- **Hardware Verification Baseline (`0.2.0rc2` / commit `4366c8b` on `2026-12-11` + earlier `compat` switch baseline)**:
+  - **Host OS**: WSL2 (Ubuntu 24.04, Linux systemd)
+  - **Reader**: Generic EMV Smartcard Reader (`Alcor Link AK9563 00 00`, USB `2ce3:9563`) via `usbipd`
   - **Card / Profile**: DITO Multi-IMSI eSIM (`ICCID` prefix `896366`, 2-digit MNC)
-  - **Gateway**: VoHive2 `v2.1.0` (Linux amd64 musl)
-  - **Verified Behavior on Historical Commits (NOT re-run on `0.2.0rc2` yet)**:
-    - Earlier prototype switched DITO `204-04 -> 515-66` via `compat` profile + `No Service` + `STATUS` -> `PROVIDE LOCAL INFORMATION` -> `REFRESH (01 03)` and restored VoHive2.
-    - Round 1 commit `75b6ef1` verified `--manage-vohive2 --inspect --json` and `already_home` idempotency on an already-HOME card (`VoWiFi #1` online in `2043ms`).
-- **Pending Manual Hardware Verification on Current `0.2.0rc2` (`feat/v0.2.0-hardening`)**:
-  - Mock PC/SC + hybrid simulated tests (`tests/`) and GitHub Actions CI pass against **simulated connections only**, NOT physical SIM cards.
-  1. Re-run `sudo python3 switch_home_imsi.py --manage-vohive2 --inspect --json` on physical DITO card to verify `EF_ICCID` (`2FE2`), `EF_AD` (`6FAD`), `inspect_already_home` / `confirmed_by_ef_ad`, and 3-unit systemd restore checks on `0.2.0rc2`.
-  2. When a card naturally enters roaming (`204-04`), verify end-to-end `compat` regression on `0.2.0rc2` and optionally test `--terminal-profile scoped --allow-unverified` separately.
+  - **Gateway**: VoHive2 `v2.1.0` (`v2.1.0+gdf7d9ad0`, Linux amd64 musl)
+  - **Verified on `0.2.0rc2` (`4366c8b`) Physical DITO Card**:
+    - `--manage-vohive2 --inspect --json`: verified `EF_ICCID` (`2FE2`), `EF_IMSI` (`6F07`), `EF_AD` (`6FAD` = `2`), `card_match: true`, `plmn_match_confidence: "confirmed_by_ef_ad"`, `status: "inspect_already_home"`, `service_restored: true`, and live VoHive2 VoWiFi re-registration (`REGISTER 200` in `1867ms`).
+    - `--manage-vohive2 --mcc 515 --mnc 66 --json`: verified idempotent `already_home` skip (`action_performed: false`, no STK APDUs sent), `service_restored: true`, and live VoHive2 VoWiFi re-registration (`REGISTER 200` in `1716ms`).
+  - **Historical `compat` End-to-End Roaming->Home Baseline**:
+    - Earlier prototype verified end-to-end DITO `204-04 -> 515-66` switch via `compat` profile + `No Service` + `STATUS` -> `PROVIDE LOCAL INFORMATION` -> `REFRESH (01 03)`.
+- **Deferred / Unverified on Hardware (`v0.2.0`)**:
+  - Mock PC/SC + hybrid simulated tests (`tests/`) and GitHub Actions CI run against **simulated connections only**, NOT physical SIM cards.
+  1. End-to-end `compat` roaming (`204-04`) -> HOME (`515-66`) regression on `v0.2.0` is deferred until a natural roaming occurrence (card remained HOME; roaming was intentionally not induced).
+  2. `scoped` Terminal Profile (`--terminal-profile scoped --allow-unverified`) and all non-DITO carriers remain unverified on hardware.
 
 ---
 

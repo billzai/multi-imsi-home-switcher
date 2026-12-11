@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multi-imsi-home-switcher"
+version = "0.2.0"
+description = "A safety-focused diagnostic and HOME IMSI recovery tool for Multi-IMSI SIM/eSIM cards and PC/SC-based VoWiFi gateways."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+pcsc = ["pyscard>=2.0.0"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+multi-imsi-home-switcher = "multi_imsi_switcher.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]

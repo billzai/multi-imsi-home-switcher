@@ -21,6 +21,7 @@ All notable changes to this project will be documented in this file.
 ### Engineering & Documentation
 - Refactored into `src/multi_imsi_switcher/` with `pyproject.toml`, keeping `switch_home_imsi.py` as a compatibility entrypoint.
 - Added 29 Mock PC/SC unit tests (`tests/`) and GitHub Actions CI (`.github/workflows/ci.yml`).
+- Verified `--manage-vohive2 --inspect --json`, idempotent `already_home` exit, `SCOPED_TERMINAL_PROFILE` STK handshake (`POLL INTERVAL` + `STATUS` -> `PROVIDE LOCAL INFORMATION`), and clean VoHive2 VoWiFi recovery on live DITO hardware.
 - Added MIT `LICENSE`, bilingual `README.md` / `README.zh-CN.md`, `AGENTS.md`, `COMPATIBILITY.md`, `SECURITY.md`, `CONTRIBUTING.md`, and `CHANGELOG.md`.
 
 ## [0.1.0] - 2026-12-11

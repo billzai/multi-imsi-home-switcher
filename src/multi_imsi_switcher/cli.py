@@ -1,6 +1,7 @@
 """Command-line interface for multi-imsi-home-switcher."""
 
 import argparse
+import gc
 import json
 import signal
 import sys
@@ -168,6 +169,10 @@ def main(
 
     exit_code = int(ExitCode.SUCCESS)
     result: SwitchResult | None = None
+    reader_list = None
+    chosen = None
+    conn = None
+    kwargs = None
 
     try:
         if coordinator is not None:
@@ -287,6 +292,12 @@ def main(
         )
         exit_code = int(ExitCode.INTERRUPTED)
     finally:
+        # Release pyscard connection/context references before stopping pcscd.service
+        kwargs = None
+        conn = None
+        chosen = None
+        reader_list = None
+        gc.collect()
         if coordinator is not None:
             restored = coordinator.restore()
             if result is not None:

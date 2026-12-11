@@ -20,7 +20,10 @@
 - **Reader**: Generic EMV Smartcard Reader (`Alcor Link AK9563`) via `usbipd`
 - **Card / Profile**: DITO Multi-IMSI eSIM (`ICCID` prefix `896366`)
 - **Gateway**: VoHive2 `v2.1.0` (Linux amd64 musl)
-- **Verified Profile**: `COMPAT_TERMINAL_PROFILE` (`--terminal-profile compat`); `SCOPED_TERMINAL_PROFILE` (`--terminal-profile scoped`) is verified against Mock PC/SC and pending live hardware re-verification.
+- **Hardware Verification Details**:
+  - Full roaming-to-home switch (`204-04 -> 515-66` via `REFRESH`) was verified live under `COMPAT_TERMINAL_PROFILE` (`--terminal-profile compat`).
+  - `SCOPED_TERMINAL_PROFILE` (`--terminal-profile scoped`) was verified live on the DITO SIM (woke `POLL INTERVAL (0x03)` and `STATUS` -> `PROVIDE LOCAL INFORMATION (0x26, qual=0x00)` with 0 unsupported commands; card was already on `515-66` HOME so `REFRESH` was not needed/triggered).
+  - `--manage-vohive2 --inspect --json` and idempotent `--manage-vohive2 --mcc 515 --mnc 66 --json` (`already_home`) were verified live, cleanly restoring `vohive2.service` (`active`) and DITO VoWiFi registration.
 
 ---
 

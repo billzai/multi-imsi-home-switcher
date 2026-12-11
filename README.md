@@ -2,54 +2,52 @@
 
 *A safety-focused diagnostic and HOME IMSI recovery tool for Multi-IMSI SIM/eSIM cards and PC/SC-based VoWiFi gateways.*
 
-**Language**: English | [简体中文](./README.zh-CN.md) | [完整实操教程 (中文)](./DITO_Multi_IMSI_切回HOME身份教程.md)  
+**Language**: English | [简体中文](./README.zh-CN.md) | [Full Guide (中文)](./DITO_Multi_IMSI_切回HOME身份教程.md)  
 **Companion Gateway (VoHive2)**: [`iniwex5/vohive-release`](https://github.com/iniwex5/vohive-release) ([Releases](https://github.com/iniwex5/vohive-release/releases))
 
 ---
 
-## Why This Tool Exists
+## Scope, Guarantees & Limitations
 
-Multi-IMSI SIM/eSIM cards (such as **DITO Philippines**, home PLMN `515-66`) automatically switch `EF_IMSI` to a roaming sponsor IMSI (e.g., Vodafone NL `204-04`) when used overseas. When inserted into a USB CCID smartcard reader for **VoHive2**, there is no cellular modem to drive USAT/STK polling, so the card stays stuck on the roaming IMSI and VoHive2 blocks at *"Observing VoWiFi HOME identity"* (`vowifi_imsi: capture`).
-
-This tool uses **PC/SC** (`pyscard`) and standard **3GPP TS 31.111 / ETSI TS 102 223** USAT/STK APDUs (`TERMINAL PROFILE` -> `ENVELOPE No Service` -> `STATUS` polling -> `PROVIDE LOCAL INFORMATION` -> `REFRESH`) to instruct the card's own applet to switch `EF_IMSI` back to its HOME PLMN—**without directly writing `EF_IMSI` or performing any eSIM profile management operations**.
-
-> ⚠️ **Important Note**: Recovering the SIM's HOME IMSI (`imsi_verified: true`) is distinct from VoWiFi registration (`vowifi_registered: null`). Even after `EF_IMSI` returns to `515-66`, VoWiFi registration still depends on VoHive2 configuration, network connectivity, ePDG reachability, and carrier entitlement.
+- **Supported Platforms**: Designed for **Linux / WSL2** (`pcscd` + `python3-pyscard`). `--manage-vohive2` is strictly **Linux systemd only**. Non-Linux platforms can run `--help` / `--version` and offline tests cleanly, and reject `--manage-vohive2`.
+- **What It Does**: Sends read-only USIM file selects/reads (`3F00`, `2F00`, `2FE2` `EF_ICCID`, `6F07` `EF_IMSI`, `6FAD` `EF_AD`, USIM AID) and standard **3GPP TS 31.111 / ETSI TS 102 223** USAT/STK APDUs (`TERMINAL PROFILE`, `ENVELOPE 0xD6 Location Status`, `STATUS`, `FETCH`, `TERMINAL RESPONSE`) so the card's own applet switches `EF_IMSI` back to its HOME PLMN. It **does not** directly write `EF_IMSI` or perform any eSIM profile management.
+- **Safety Boundaries (and What We Do Not Overclaim)**:
+  - Outbound APDUs pass through a default-deny structural/semantic validator (`src/multi_imsi_switcher/safety.py`) that blocks ISD-R (`A0000005591010...`), `0xD3` menu selection, `0xD7` timer expiration, and non-allowlisted FIDs/CLA-INS.
+  - Because smartcards execute proprietary applets internally, no software tool can promise "zero hardware risk across all cards"; read `--inspect` first, and unverified carriers or card mismatches are blocked from switching unless `--allow-unverified` is explicitly passed.
+- **Cooperative Timeout Model**: `--timeout` is a **cooperative inter-APDU deadline** (`timeout_model: "cooperative_between_apdus"`). It stops further APDU steps after the deadline, but **cannot preempt a blocking PC/SC `SCardTransmit` C-library call** in progress.
+- **Terminal Profile Verification Status**:
+  - `compat` (default): **End-to-end hardware-verified** on DITO Philippines (`204-04 -> 515-66`).
+  - `scoped`: Strictly follows **ETSI TS 102 223 §5.2** (Byte 1 `0x01`, Byte 2 `0x01`, Byte 3 `0xE8`, Byte 4 `0x40`, Byte 5 `0x11`, Bytes 6–20 `0x00`), verified in Mock PC/SC tests only and **not yet end-to-end verified on roaming->home hardware** (requires `--allow-unverified`).
+- **SIM Recovery vs. VoWiFi Registration**: `imsi_verified: true` only confirms `EF_IMSI` matches the target HOME PLMN (and `EF_AD` MNC length when readable). `vowifi_registered` is always `null` because VoWiFi registration depends separately on VoHive2, network, ePDG, and carrier entitlement.
 
 ---
 
 ## 🤖 AI Agent Quickstart
 
-Read [`AGENTS.md`](./AGENTS.md) before automating. **Never** pipe an unverified mutable `main` script straight into `sudo python3`; prefer a pinned release archive/checksum or inspect a local clone first.
+Read [`AGENTS.md`](./AGENTS.md) before automating. Prefer a pinned Release archive with `sha256sum` verification or a reviewed local clone; do not blindly pipe mutable `main` scripts into `sudo python3`.
 
 ```text
 Please follow AGENTS.md in https://github.com/billzai/multi-imsi-home-switcher (companion gateway: VoHive2 at https://github.com/iniwex5/vohive-release) to inspect and recover the HOME IMSI of the Multi-IMSI SIM/eSIM in my Linux/WSL2 USB CCID reader.
 
-Mandatory safety rules:
+Mandatory rules:
 1. NEVER target ISD-R (A0000005591010FFFFFFFF8900000100) or delete/disable/reset any eSIM profile.
 2. NEVER trigger STK Menu Selection (0xD3) or LPAe Menu (0xF1).
-3. Only run from a pinned release or reviewed local clone; do NOT run mutable main scripts directly as root without verification.
-4. Always run `--list-readers` and `--inspect --json` before switching. If multiple readers exist, stop and ask which one to use.
+3. Run from a pinned release or reviewed local clone; NEVER blindly run mutable main scripts as root.
+4. Always run `--list-readers` and `--inspect --json` first. Stop and ask if multiple readers exist or `card_match` is false.
 5. Do NOT run `wsl --shutdown` or modify Windows host files or systemd unit files.
 
 Steps:
 1. Ensure `pcscd`, `pcsc-tools`, and `python3-pyscard` are installed.
-2. If VoHive2 is running, stop `vohive2.service` and start `pcscd.service` (or pass `--manage-vohive2` so service state is recorded and restored automatically on exit/Ctrl+C).
-3. Run `sudo timeout 3 pcsc_scan -r` to verify reader visibility, then run:
+2. Run `sudo timeout 3 pcsc_scan -r` (if VoHive2 is running, use `--manage-vohive2` after user confirmation).
+3. Run read-only inspection first:
    `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --inspect --json`
-4. If `status == "already_home"`, stop immediately and restore services. Otherwise run:
+   Note: exit_code=0 on `--inspect` or `--dry-run` only means read-only execution succeeded (`action_performed: false`, `final_imsi: null`); it does NOT mean HOME recovery occurred.
+4. If `status == "already_home"` and `imsi_verified == true`, stop without switching. Otherwise run:
    `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json`
-   (Only add `--allow-unverified` if I explicitly requested testing an unverified carrier.)
-5. Verify JSON output shows `exit_code == 0`, `imsi_verified == true`, and `final_plmn == "51566"` (report masked `final_imsi`, never raw IMSI).
-6. Restore VoHive2 cleanly (`stop pcscd` -> `start vohive2` -> wait 1s -> `stop pcscd` if `Wants=pcscd.service` re-triggered it), then report SIM HOME IMSI status and VoHive2 status separately.
+   (Only pass `--allow-unverified` if I explicitly approve testing an unverified carrier, mismatched card, or `scoped` profile.)
+5. Verify JSON output has `exit_code == 0`, `action_performed == true`, `final_state == "verified"`, `imsi_verified == true`, and `final_plmn == "51566"`. Keep `final_imsi` masked.
+6. If services were stopped/restarted, verify `service_restored == true` (`vohive2.service` active, `pcscd.service` inactive) and report SIM recovery status and VoHive2/VoWiFi status separately.
 ```
-
----
-
-## 📦 Companion Gateway: VoHive2 Deployment Notes
-
-- **[`iniwex5/vohive-release`](https://github.com/iniwex5/vohive-release)**: Core Rust VoWiFi/IMS gateway (`https://localhost:7575`). Only download binaries from official GitHub Releases (official README warns that the old Telegram group was deleted and its handle squatted).
-- **`multi-imsi-home-switcher`** (this repository): One-shot diagnostic & HOME IMSI recovery utility. Once `EF_IMSI` is restored and captured by VoHive2 (`is_home: true`), VoHive2 runs standalone.
-- **Systemd `Resource busy` pitfall**: VoHive2 claims USB CCID readers directly via `usbfs`, which conflicts with `pcscd`. Avoid putting `Wants=pcscd.service` in `/etc/systemd/system/vohive2.service`.
 
 ---
 
@@ -59,44 +57,43 @@ Steps:
 # 1. Install dependencies (Ubuntu / Debian)
 sudo apt-get update && sudo apt-get install -y pcscd pcsc-tools python3-pyscard
 
-# 2. List readers and inspect read-only (with VoHive2 stopped and pcscd running)
+# 2. List readers and inspect read-only
 sudo python3 switch_home_imsi.py --list-readers
 sudo python3 switch_home_imsi.py --inspect --json
 
 # 3. Preview plan without STK state changes
-sudo python3 switch_home_imsi.py --dry-run
+sudo python3 switch_home_imsi.py --dry-run --json
 
-# 4. Switch verified DITO (515-66) back to HOME IMSI
-#    Add --manage-vohive2 to automatically stop/restore vohive2.service & pcscd.service
+# 4. Switch verified DITO (515-66) back to HOME IMSI (default compat profile)
+#    Add --manage-vohive2 on Linux systemd to coordinate and verify full service restoration
 sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json
 
-# 5. If scoped Terminal Profile does not wake a card, fallback to legacy v0.1 profile:
-sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile compat --verbose
+# 5. Test ETSI TS 102 223 scoped profile (experimental; requires explicit flag)
+sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile scoped --allow-unverified --json
 ```
 
 ### Exit Codes
 
 | Code | Meaning |
 | :--- | :--- |
-| `0` | Success (`success`, `already_home`, `inspect_*`, or `dry_run_ready`) |
-| `2` | Usage error (invalid args, multiple readers unselected, or unverified carrier without `--allow-unverified`) |
-| `10` | IMSI unchanged after switch attempt |
-| `11` | IMSI changed to a non-target PLMN |
-| `20` | APDU blocked by safety validator |
-| `21` | Protocol error, malformed/truncated TLV, or timeout |
-| `22` | PC/SC reader missing or disconnected |
-| `23` | Service coordination/restoration error |
+| `0` | Execution completed (`success` / `already_home` / read-only `inspect` or `dry-run`; check `action_performed` & `final_state`) |
+| `2` | Usage / validation error (bad args, multiple readers unselected, `card_mismatch`, or unverified carrier/profile without `--allow-unverified`) |
+| `10` | IMSI unchanged after switch attempt (`final_state: "unchanged"`) |
+| `11` | IMSI changed to non-target PLMN or `EF_AD` MNC length mismatch |
+| `20` | APDU blocked by `safety.py` (`final_imsi: null`, `final_state: "unknown"`) |
+| `21` | Protocol error, malformed/truncated TLV, or cooperative timeout (`final_imsi: null`, `final_state: "unknown"`) |
+| `22` | PC/SC reader missing or disconnected (`final_imsi: null`, `final_state: "unknown"`) |
+| `23` | Operation lock conflict or service coordination/restoration failure |
 | `130` | Interrupted by signal (`Ctrl+C`) |
 
 ---
 
-## 📚 Documentation & Repository Layout
+## 📚 Documentation & Tests
 
-- [`README.zh-CN.md`](./README.zh-CN.md) — 简体中文首页与 AI 提示词
+- [`README.zh-CN.md`](./README.zh-CN.md) — 简体中文主页
 - [`DITO_Multi_IMSI_切回HOME身份教程.md`](./DITO_Multi_IMSI_切回HOME身份教程.md) — 深度原理解析与 APDU 速查表
-- [`AGENTS.md`](./AGENTS.md) — AI Agent 执行规范与退出码约束
-- [`COMPATIBILITY.md`](./COMPATIBILITY.md) — 运营商实测兼容性矩阵
-- [`SECURITY.md`](./SECURITY.md) — 安全边界与漏洞报告指南
-- [`CONTRIBUTING.md`](./CONTRIBUTING.md) & [`CHANGELOG.md`](./CHANGELOG.md)
-- `src/multi_imsi_switcher/` — 模块化核心包（`safety.py`, `tlv.py`, `protocol.py`, `carriers.py`, `service_coordinator.py`, `cli.py`）
-- `tests/` — 29 项 Mock PC/SC 自动化测试（`pytest -v`）
+- [`AGENTS.md`](./AGENTS.md) — AI Agent 执行规范与 JSON/退出码说明
+- [`COMPATIBILITY.md`](./COMPATIBILITY.md) — 运营商及 Terminal Profile 实测兼容性矩阵
+- [`SECURITY.md`](./SECURITY.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) / [`CHANGELOG.md`](./CHANGELOG.md)
+- [`LICENSE`](./LICENSE) — MIT License (awaiting final owner review before `v0.2.0` release merge)
+- `tests/` — 32 Mock PC/SC & hardware-trace replay unit tests (`pytest -v`)

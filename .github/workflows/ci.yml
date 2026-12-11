@@ -21,10 +21,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install test dependencies
+      - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest
+          pip install pytest setuptools
+          pip install --no-deps .
 
       - name: Compile check
         run: |
@@ -34,7 +35,9 @@ jobs:
         run: |
           pytest -v
 
-      - name: Verify CLI help & version
+      - name: Verify installed package CLI & compatibility script
         run: |
+          multi-imsi-home-switcher --version
+          multi-imsi-home-switcher --help
           python switch_home_imsi.py --version
           python switch_home_imsi.py --help

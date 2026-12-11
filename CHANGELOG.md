@@ -2,27 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.2.0] - 2026-12-11
+## [0.2.0-rc] - 2026-12-11 (Audit Round 2 Hardening on `feat/v0.2.0-hardening`)
 
-### Security & Safety
-- Added default-deny structural APDU validator (`src/multi_imsi_switcher/safety.py`) restricting `SELECT` to `3F00`, `2F00`, `6F07`, and USIM AID (`A0000000871002...`), and restricting `ENVELOPE` to `0xD6` (Location Status) and `0xD7` (Timer Expiration) — blocking `0xD3` menu selection and any ISD-R AID references.
-- Unknown or unimplemented STK commands now receive Result `0x30` (Command beyond ME's capabilities) instead of falsely returning `0x00` (Success).
-- Added default privacy redaction for IMSI values (`20404**********`) and `EF_IMSI` APDU bytes (`<REDACTED:N bytes>`), with explicit opt-in `--show-raw-imsi`.
-- Added `SCOPED_TERMINAL_PROFILE` as the default Terminal Profile (with `--terminal-profile compat` preserved for legacy fallback).
+### Security & Standards Compliance
+- Corrected `SCOPED_TERMINAL_PROFILE` byte/bit definitions directly against **ETSI TS 102 223 §5.2 / 3GPP TS 31.111 §5.2** (`01 01 E8 40 11 00...`) and documented that only `compat` has end-to-end roaming->home hardware verification (`compat` restored as default; `scoped` requires `--allow-unverified`).
+- Tightened `safety.py`: removed unused `0xD7` ENVELOPE permission, enforced semantic C-TLV validation on `TERMINAL RESPONSE` (`0x01`, `0x02`, `0x03`) and `ENVELOPE 0xD6` (`0x19=[0x03]`, `0x02=[0x82,0x81]`, `0x1B in {0,1,2}`), bounded `READ BINARY` `Le` (`1..32`), and added `EF_ICCID` (`2FE2`) + `EF_AD` (`6FAD`) read-only allowlist entries with default ICCID/IMSI redaction.
+- Implemented honest proactive command semantics: `TIMER MANAGEMENT (0x27)`, `SELECT ITEM (0x24)`, `REFRESH (0x04 UICC Reset)`, and all `PROVIDE LOCAL INFORMATION` qualifiers other than `0x00` return `0x30` (Command beyond ME's capabilities) instead of fabricating IMEI/time/language/RAT or faking success; `POLLING OFF (0x04)` stops subsequent `STATUS` polls; `SET UP MENU (0x25)` is only acknowledged in `compat` mode with an explicit warning.
 
-### Reliability & Protocol
-- Fixed success verification: now explicitly checks `final_imsi.startswith(target_plmn)` and returns distinct exit codes (`0`, `2`, `10`, `11`, `20`, `21`, `22`, `23`, `130`).
-- Added idempotency check: exits safely with `already_home` (`0`) without sending STK commands when already on the target HOME PLMN.
-- Hardened BER-TLV and Comprehension-TLV parsers (`tlv.py`) with bounds checking, canonical length checks, and duplicate tag preservation.
-- Bounded `61XX` (`GET RESPONSE`) retries, restricted `6CXX` retries to Case-2 `Le` read commands, enforced `SELECT` status checks, and added execution `--timeout`.
-- Added safe multi-reader detection (refuses silent index `0` when multiple readers exist), `--list-readers`, `--reader-name`, `--inspect`, `--dry-run`, `--json`, `--version`, and `--allow-unverified` gate for untested carriers.
-- Added optional `--manage-vohive2` service coordinator (`service_coordinator.py`) with advisory locking and signal-safe state restoration.
+### Card Verification, Reliability & Cross-Platform Support
+- Added physical card identity verification (`EF_ICCID` prefix + `EF_IMSI` PLMN matching against `CarrierSpec.iccid_prefixes` / `known_roaming_plmns`) blocking mismatched cards (`card_mismatch`) unless `--allow-unverified` is passed.
+- Added `EF_AD` (`6FAD`) MNC length reading (`2` or `3` digits) to detect 2/3-digit MNC ambiguity (`plmn_match_confidence`: `confirmed_by_ef_ad` / `prefix_only_ambiguous` / `mnc_length_mismatch`).
+- Fixed `final_imsi` / `final_state` semantics: `final_imsi` is now `None` (`null` in JSON) and `final_state` is `"unknown"` or `"not_attempted"` whenever Phase 4 re-read is not executed or fails.
+- Hardened `VoHiveServiceCoordinator` and `OperationLock`: added `subprocess.run(..., timeout=...)` and error classification, symlink-safe `O_NOFOLLOW` advisory locking across all state-changing `switch` runs, post-restore verification of all three systemd units (`vohive2.service`, `pcscd.service`, `pcscd.socket`), and Linux-only gating for `--manage-vohive2` with clean cross-platform imports.
+- Updated `README.md`, `README.zh-CN.md`, `AGENTS.md`, `COMPATIBILITY.md`, and `DITO_Multi_IMSI_切回HOME身份教程.md` to accurately describe cooperative inter-APDU timeouts, inspect/dry-run exit codes, and unverified status.
 
-### Engineering & Documentation
-- Refactored into `src/multi_imsi_switcher/` with `pyproject.toml`, keeping `switch_home_imsi.py` as a compatibility entrypoint.
-- Added 29 Mock PC/SC unit tests (`tests/`) and GitHub Actions CI (`.github/workflows/ci.yml`).
-- Verified `--manage-vohive2 --inspect --json`, idempotent `already_home` exit, `SCOPED_TERMINAL_PROFILE` STK handshake (`POLL INTERVAL` + `STATUS` -> `PROVIDE LOCAL INFORMATION`), and clean VoHive2 VoWiFi recovery on live DITO hardware.
-- Added MIT `LICENSE`, bilingual `README.md` / `README.zh-CN.md`, `AGENTS.md`, `COMPATIBILITY.md`, `SECURITY.md`, `CONTRIBUTING.md`, and `CHANGELOG.md`.
+### Testing & CI
+- Upgraded `tests/mock_scard.py` to check ETSI TS 102 223 §5.2 bits independently and simulate `EF_ICCID` / `EF_AD`.
+- Expanded Mock PC/SC unit tests to 32 cases including wrong-card rejection, MNC length mismatch/ambiguity, `TIMER MANAGEMENT` / `POLLING OFF` / `REFRESH 0x04` handling, service restore mismatch/timeout, lock conflicts, non-Linux platform gating, and redacted DITO hardware-trace replay regression (`tests/test_hardware_trace_regression.py`).
+- Updated `.github/workflows/ci.yml` to install the package (`pip install --no-deps .`) and verify the `multi-imsi-home-switcher` console entrypoint.
 
 ## [0.1.0] - 2026-12-11
-- Initial verified prototype for switching DITO Multi-IMSI (`204-04` -> `515-66`) via PC/SC + USAT/STK.
+- Initial hardware-verified prototype for switching DITO Multi-IMSI (`204-04` -> `515-66`) via PC/SC + USAT/STK.

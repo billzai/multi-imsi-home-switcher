@@ -10,8 +10,8 @@ from typing import Callable
 from . import __version__
 from .carriers import lookup_carrier
 from .exit_codes import ExitCode
-from .protocol import TERMINAL_PROFILES, SwitchResult, execute_workflow
-from .service_coordinator import ServiceCoordinationError, VoHiveServiceCoordinator
+from .protocol import PROFILE_VERIFICATION, TERMINAL_PROFILES, SwitchResult, execute_workflow
+from .service_coordinator import OperationLock, ServiceCoordinationError, VoHiveServiceCoordinator
 
 
 def _default_get_readers():
@@ -67,30 +67,35 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--list-readers", action="store_true", help="List available PC/SC readers and exit")
     parser.add_argument("--reader-index", type=int, default=None, help="Explicit PC/SC reader index (>= 0)")
     parser.add_argument("--reader-name", default=None, help="Select PC/SC reader by case-insensitive substring")
-    parser.add_argument("--inspect", action="store_true", help="Read-only check of current EF_IMSI without STK commands")
+    parser.add_argument("--inspect", action="store_true", help="Read-only check of EF_ICCID/EF_IMSI/EF_AD without STK commands")
     parser.add_argument("--dry-run", action="store_true", help="Preview switch plan without sending STK state changes")
     parser.add_argument(
         "--allow-unverified",
         action="store_true",
-        help="Allow switching on carriers not yet verified on hardware",
+        help="Allow switching on unverified carriers, mismatched cards, or unverified Terminal Profile modes",
     )
     parser.add_argument(
         "--terminal-profile",
         choices=sorted(TERMINAL_PROFILES.keys()),
-        default="scoped",
-        help="Terminal Profile capability mode (default: scoped; use compat for full legacy v0.1 profile)",
+        default="compat",
+        help="Terminal Profile mode (default: compat [hardware-verified]; scoped requires --allow-unverified)",
     )
     parser.add_argument("--polls", type=int, default=3, help="Number of STATUS polls (1-10, default: 3)")
-    parser.add_argument("--timeout", type=float, default=30.0, help="Overall card execution timeout in seconds (default: 30)")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="Cooperative inter-APDU deadline in seconds (does not interrupt a blocking SCardTransmit call; default: 30)",
+    )
     parser.add_argument("--settle-seconds", type=float, default=2.0, help="Wait seconds before re-reading EF_IMSI (default: 2)")
     parser.add_argument(
         "--manage-vohive2",
         action="store_true",
-        help="Safely stop VoHive2 / start pcscd before running and restore original service state afterwards",
+        help="Linux systemd only: stop VoHive2 / start pcscd before running and restore original service state afterwards",
     )
     parser.add_argument("--json", action="store_true", dest="json_output", help="Emit machine-readable JSON output")
-    parser.add_argument("--verbose", action="store_true", help="Print TX/RX APDU traces (IMSI bytes redacted by default)")
-    parser.add_argument("--show-raw-imsi", action="store_true", help="Display unmasked IMSI (opt-in; disabled by default)")
+    parser.add_argument("--verbose", action="store_true", help="Print TX/RX APDU traces (IMSI/ICCID bytes redacted by default)")
+    parser.add_argument("--show-raw-imsi", action="store_true", help="Display unmasked IMSI/ICCID (opt-in; disabled by default)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
@@ -100,7 +105,9 @@ def main(
     get_readers_fn: Callable[[], list] | None = None,
     connect_fn: Callable | None = None,
     coordinator_factory: Callable[[], VoHiveServiceCoordinator] | None = None,
+    lock_factory: Callable[[], OperationLock] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
+    platform_name: str | None = None,
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -118,6 +125,7 @@ def main(
     if args.settle_seconds < 0:
         parser.error("--settle-seconds must be >= 0")
 
+    active_platform = platform_name or sys.platform
     get_readers = get_readers_fn or _default_get_readers
     connect = connect_fn or _default_connect
 
@@ -130,21 +138,22 @@ def main(
 
     carrier = lookup_carrier(args.mcc, args.mnc)
     mode = "inspect" if args.inspect else ("dry-run" if args.dry_run else "switch")
+    tp_verified = PROFILE_VERIFICATION[args.terminal_profile]
 
-    if mode == "switch" and not carrier.verified and not args.allow_unverified:
-        msg = (
-            f"Carrier {carrier.plmn_dashed} is unverified. "
-            "Use --inspect or --dry-run first, or pass --allow-unverified to proceed."
-        )
+    if args.manage_vohive2 and not active_platform.startswith("linux"):
+        msg = f"--manage-vohive2 is only supported on Linux systemd (current platform: {active_platform})."
         res = SwitchResult(
             version=__version__,
             reader="",
             target_plmn=carrier.plmn,
             carrier_name=carrier.name,
             carrier_verified=carrier.verified,
+            terminal_profile_mode=args.terminal_profile,
+            terminal_profile_verified=tp_verified,
             mode=mode,
             status="usage_error",
             exit_code=ExitCode.USAGE_ERROR,
+            final_state="not_attempted",
             error=msg,
         )
         if args.json_output:
@@ -153,12 +162,69 @@ def main(
             print(f"ERROR: {msg}", file=sys.stderr)
         return int(ExitCode.USAGE_ERROR)
 
+    if mode == "switch" and not args.allow_unverified:
+        if not carrier.verified:
+            msg = (
+                f"Carrier {carrier.plmn_dashed} is unverified. "
+                "Use --inspect or --dry-run first, or pass --allow-unverified to proceed."
+            )
+            res = SwitchResult(
+                version=__version__,
+                reader="",
+                target_plmn=carrier.plmn,
+                carrier_name=carrier.name,
+                carrier_verified=carrier.verified,
+                terminal_profile_mode=args.terminal_profile,
+                terminal_profile_verified=tp_verified,
+                mode=mode,
+                status="unverified_carrier_blocked",
+                exit_code=ExitCode.USAGE_ERROR,
+                final_state="not_attempted",
+                error=msg,
+            )
+            if args.json_output:
+                emit_json(res.to_dict(show_raw_imsi=args.show_raw_imsi))
+            else:
+                print(f"ERROR: {msg}", file=sys.stderr)
+            return int(ExitCode.USAGE_ERROR)
+        if not tp_verified:
+            msg = (
+                f"Terminal Profile {args.terminal_profile!r} is not end-to-end verified on hardware. "
+                "Use default --terminal-profile compat or pass --allow-unverified."
+            )
+            res = SwitchResult(
+                version=__version__,
+                reader="",
+                target_plmn=carrier.plmn,
+                carrier_name=carrier.name,
+                carrier_verified=carrier.verified,
+                terminal_profile_mode=args.terminal_profile,
+                terminal_profile_verified=tp_verified,
+                mode=mode,
+                status="unverified_profile_blocked",
+                exit_code=ExitCode.USAGE_ERROR,
+                final_state="not_attempted",
+                error=msg,
+            )
+            if args.json_output:
+                emit_json(res.to_dict(show_raw_imsi=args.show_raw_imsi))
+            else:
+                print(f"ERROR: {msg}", file=sys.stderr)
+            return int(ExitCode.USAGE_ERROR)
+
+    need_lock = (mode == "switch") or (args.manage_vohive2 and not args.list_readers)
+    op_lock = None
     coordinator = None
     prev_sigint = None
     prev_sigterm = None
+
+    if need_lock:
+        op_lock = lock_factory() if lock_factory else OperationLock()
+
     if args.manage_vohive2 and not args.list_readers:
         coordinator = coordinator_factory() if coordinator_factory else VoHiveServiceCoordinator(use_sudo=False)
 
+    if need_lock:
         def _handle_signal(signum, _frame):
             raise KeyboardInterrupt(f"Signal {signum} received")
 
@@ -175,108 +241,136 @@ def main(
     kwargs = None
 
     try:
-        if coordinator is not None:
+        if op_lock is not None:
             try:
-                coordinator.prepare_for_pcsc()
+                op_lock.acquire()
             except ServiceCoordinationError as exc:
-                res = SwitchResult(
-                    version=__version__,
-                    reader="",
-                    target_plmn=carrier.plmn,
-                    carrier_name=carrier.name,
-                    carrier_verified=carrier.verified,
-                    mode=mode,
-                    status="service_error",
-                    exit_code=ExitCode.SERVICE_ERROR,
-                    service_restored=False,
-                    error=str(exc),
-                )
-                if args.json_output:
-                    emit_json(res.to_dict(show_raw_imsi=args.show_raw_imsi))
-                else:
-                    print(f"ERROR: {exc}", file=sys.stderr)
-                return int(ExitCode.SERVICE_ERROR)
-
-        try:
-            reader_list = get_readers()
-        except Exception as exc:
-            res = SwitchResult(
-                version=__version__,
-                reader="",
-                target_plmn=carrier.plmn,
-                carrier_name=carrier.name,
-                carrier_verified=carrier.verified,
-                mode=mode,
-                status="reader_error",
-                exit_code=ExitCode.READER_ERROR,
-                error=f"Failed to enumerate PC/SC readers: {exc}",
-            )
-            result = res
-            exit_code = int(ExitCode.READER_ERROR)
-        else:
-            if args.list_readers:
-                names = [str(r) for r in reader_list]
-                if args.json_output:
-                    emit_json({"version": __version__, "readers": names, "exit_code": 0})
-                else:
-                    if not names:
-                        print("No PC/SC smartcard readers found.")
-                    for idx, name in enumerate(names):
-                        print(f"[{idx}] {name}")
-                return int(ExitCode.SUCCESS)
-
-            chosen, sel_err = select_reader(reader_list, args.reader_index, args.reader_name)
-            if chosen is None:
-                code = ExitCode.READER_ERROR if not reader_list else ExitCode.USAGE_ERROR
                 result = SwitchResult(
                     version=__version__,
                     reader="",
                     target_plmn=carrier.plmn,
                     carrier_name=carrier.name,
                     carrier_verified=carrier.verified,
+                    terminal_profile_mode=args.terminal_profile,
+                    terminal_profile_verified=tp_verified,
                     mode=mode,
-                    status="reader_error" if code == ExitCode.READER_ERROR else "usage_error",
-                    exit_code=code,
-                    error=sel_err,
+                    status="lock_conflict",
+                    exit_code=ExitCode.SERVICE_ERROR,
+                    final_state="not_attempted",
+                    error=str(exc),
                 )
-                exit_code = int(code)
+                exit_code = int(ExitCode.SERVICE_ERROR)
+
+        if result is None and coordinator is not None:
+            try:
+                coordinator.prepare_for_pcsc()
+            except ServiceCoordinationError as exc:
+                result = SwitchResult(
+                    version=__version__,
+                    reader="",
+                    target_plmn=carrier.plmn,
+                    carrier_name=carrier.name,
+                    carrier_verified=carrier.verified,
+                    terminal_profile_mode=args.terminal_profile,
+                    terminal_profile_verified=tp_verified,
+                    mode=mode,
+                    status="service_error",
+                    exit_code=ExitCode.SERVICE_ERROR,
+                    final_state="not_attempted",
+                    error=str(exc),
+                )
+                exit_code = int(ExitCode.SERVICE_ERROR)
+
+        if result is None:
+            try:
+                reader_list = get_readers()
+            except Exception as exc:
+                result = SwitchResult(
+                    version=__version__,
+                    reader="",
+                    target_plmn=carrier.plmn,
+                    carrier_name=carrier.name,
+                    carrier_verified=carrier.verified,
+                    terminal_profile_mode=args.terminal_profile,
+                    terminal_profile_verified=tp_verified,
+                    mode=mode,
+                    status="reader_error",
+                    exit_code=ExitCode.READER_ERROR,
+                    final_state="not_attempted",
+                    error=f"Failed to enumerate PC/SC readers: {exc}",
+                )
+                exit_code = int(ExitCode.READER_ERROR)
             else:
-                reader_str = str(chosen)
-                log(f"Reader: {reader_str}")
-                try:
-                    conn = connect(chosen)
-                except Exception as exc:
+                if args.list_readers:
+                    names = [str(r) for r in reader_list]
+                    if args.json_output:
+                        emit_json({"version": __version__, "readers": names, "exit_code": 0})
+                    else:
+                        if not names:
+                            print("No PC/SC smartcard readers found.")
+                        for idx, name in enumerate(names):
+                            print(f"[{idx}] {name}")
+                    return int(ExitCode.SUCCESS)
+
+                chosen, sel_err = select_reader(reader_list, args.reader_index, args.reader_name)
+                if chosen is None:
+                    code = ExitCode.READER_ERROR if not reader_list else ExitCode.USAGE_ERROR
                     result = SwitchResult(
                         version=__version__,
-                        reader=reader_str,
+                        reader="",
                         target_plmn=carrier.plmn,
                         carrier_name=carrier.name,
                         carrier_verified=carrier.verified,
-                        mode=mode,
-                        status="reader_error",
-                        exit_code=ExitCode.READER_ERROR,
-                        error=f"Failed to connect to reader {reader_str}: {exc}",
-                    )
-                    exit_code = int(ExitCode.READER_ERROR)
-                else:
-                    kwargs = dict(
-                        conn=conn,
-                        reader_name=reader_str,
-                        carrier=carrier,
-                        version=__version__,
-                        mode=mode,
-                        polls=args.polls,
                         terminal_profile_mode=args.terminal_profile,
-                        timeout_seconds=args.timeout,
-                        settle_seconds=args.settle_seconds,
-                        verbose=args.verbose,
-                        show_raw_imsi=args.show_raw_imsi,
-                        log_fn=log,
+                        terminal_profile_verified=tp_verified,
+                        mode=mode,
+                        status="reader_error" if code == ExitCode.READER_ERROR else "usage_error",
+                        exit_code=code,
+                        final_state="not_attempted",
+                        error=sel_err,
                     )
-                    if sleep_fn is not None:
-                        kwargs["sleep_fn"] = sleep_fn
-                    result = execute_workflow(**kwargs)
-                    exit_code = int(result.exit_code)
+                    exit_code = int(code)
+                else:
+                    reader_str = str(chosen)
+                    log(f"Reader: {reader_str}")
+                    try:
+                        conn = connect(chosen)
+                    except Exception as exc:
+                        result = SwitchResult(
+                            version=__version__,
+                            reader=reader_str,
+                            target_plmn=carrier.plmn,
+                            carrier_name=carrier.name,
+                            carrier_verified=carrier.verified,
+                            terminal_profile_mode=args.terminal_profile,
+                            terminal_profile_verified=tp_verified,
+                            mode=mode,
+                            status="reader_error",
+                            exit_code=ExitCode.READER_ERROR,
+                            final_state="not_attempted",
+                            error=f"Failed to connect to reader {reader_str}: {exc}",
+                        )
+                        exit_code = int(ExitCode.READER_ERROR)
+                    else:
+                        kwargs = dict(
+                            conn=conn,
+                            reader_name=reader_str,
+                            carrier=carrier,
+                            version=__version__,
+                            mode=mode,
+                            allow_unverified=args.allow_unverified,
+                            polls=args.polls,
+                            terminal_profile_mode=args.terminal_profile,
+                            timeout_seconds=args.timeout,
+                            settle_seconds=args.settle_seconds,
+                            verbose=args.verbose,
+                            show_raw_imsi=args.show_raw_imsi,
+                            log_fn=log,
+                        )
+                        if sleep_fn is not None:
+                            kwargs["sleep_fn"] = sleep_fn
+                        result = execute_workflow(**kwargs)
+                        exit_code = int(result.exit_code)
 
     except KeyboardInterrupt:
         result = SwitchResult(
@@ -285,9 +379,12 @@ def main(
             target_plmn=carrier.plmn,
             carrier_name=carrier.name,
             carrier_verified=carrier.verified,
+            terminal_profile_mode=args.terminal_profile,
+            terminal_profile_verified=tp_verified,
             mode=mode,
             status="interrupted",
             exit_code=ExitCode.INTERRUPTED,
+            final_state="unknown",
             error="Interrupted by user.",
         )
         exit_code = int(ExitCode.INTERRUPTED)
@@ -299,23 +396,32 @@ def main(
         reader_list = None
         gc.collect()
         if coordinator is not None:
-            restored = coordinator.restore()
+            restored, restore_err = coordinator.restore()
             if result is not None:
                 result.service_restored = restored
-                if not restored and exit_code == int(ExitCode.SUCCESS):
-                    result.status = "service_restore_failed"
-                    result.exit_code = ExitCode.SERVICE_ERROR
-                    exit_code = int(ExitCode.SERVICE_ERROR)
-            if prev_sigint is not None:
-                signal.signal(signal.SIGINT, prev_sigint)
-            if prev_sigterm is not None:
-                signal.signal(signal.SIGTERM, prev_sigterm)
+                result.service_restore_error = restore_err
+                if not restored:
+                    if exit_code == int(ExitCode.SUCCESS):
+                        result.status = "service_restore_failed"
+                        result.exit_code = ExitCode.SERVICE_ERROR
+                        exit_code = int(ExitCode.SERVICE_ERROR)
+                    if restore_err:
+                        result.error = f"{result.error}; {restore_err}" if result.error else restore_err
+        if op_lock is not None:
+            op_lock.release()
+        if prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
     if result is not None:
         if args.json_output:
             emit_json(result.to_dict(show_raw_imsi=args.show_raw_imsi))
         else:
-            log(f"Target Verified: {'YES' if result.imsi_verified else 'NO'} (target={result.target_plmn})")
+            log(
+                f"Mode: {result.mode} | Action Performed: {'YES' if result.action_performed else 'NO'} "
+                f"| Final State: {result.final_state} | Target Verified: {'YES' if result.imsi_verified else 'NO'}"
+            )
             if result.service_restored is not None:
                 log(f"Service Restored: {'YES' if result.service_restored else 'NO'}")
             if result.error:

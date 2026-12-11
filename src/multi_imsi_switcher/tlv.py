@@ -1,8 +1,8 @@
-"""Strict BER-TLV, Comprehension-TLV, PLMN BCD, and EF_IMSI parsers."""
+"""Strict BER-TLV, Comprehension-TLV, PLMN BCD, EF_IMSI, EF_ICCID, and EF_AD parsers."""
 
 
 class MalformedTlvError(ValueError):
-    """Raised when BER-TLV, Comprehension-TLV, or IMSI binary data is truncated or invalid."""
+    """Raised when BER-TLV, Comprehension-TLV, or SIM binary data is truncated or invalid."""
 
 
 def _read_length(buf: list[int], idx: int) -> tuple[int, int]:
@@ -146,3 +146,37 @@ def decode_imsi(raw: list[int]) -> str:
     if len(imsi) < 6 or len(imsi) > 15:
         raise MalformedTlvError(f"Decoded IMSI length out of 3GPP bounds (6..15): {len(imsi)}")
     return imsi
+
+
+def decode_iccid(raw: list[int]) -> str:
+    """Decode EF_ICCID (2FE2) swapped-nibble BCD content per 3GPP TS 31.102."""
+    if len(raw) < 9 or len(raw) > 10:
+        raise MalformedTlvError(f"Invalid EF_ICCID length: {len(raw)}")
+    digits: list[str] = []
+    seen_filler = False
+    for idx, x in enumerate(raw):
+        lo = x & 0x0F
+        hi = (x >> 4) & 0x0F
+        for nib in (lo, hi):
+            if nib == 0x0F:
+                seen_filler = True
+                continue
+            if seen_filler:
+                raise MalformedTlvError(f"Non-trailing digit after 0xF filler in EF_ICCID at byte {idx}.")
+            if nib > 9:
+                raise MalformedTlvError(f"Invalid ICCID BCD nibble at byte {idx}: 0x{nib:X}")
+            digits.append(str(nib))
+    iccid = "".join(digits)
+    if len(iccid) < 18 or len(iccid) > 20:
+        raise MalformedTlvError(f"Decoded ICCID length out of bounds (18..20): {len(iccid)}")
+    return iccid
+
+
+def decode_ef_ad_mnc_length(raw: list[int]) -> int | None:
+    """Decode MNC length (2 or 3 digits) from EF_AD (6FAD) byte 4 per 3GPP TS 31.102 §4.2.18."""
+    if len(raw) < 4:
+        return None
+    mnc_len = raw[3] & 0x0F
+    if mnc_len in (2, 3):
+        return mnc_len
+    return None

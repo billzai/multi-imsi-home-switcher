@@ -78,8 +78,9 @@
 ## 三、⚠️ 安全红线（操作前必读）
 
 1. **严禁触碰 ISD-R（`A0000005591010FFFFFFFF8900000100`）**：切勿向 eUICC 管理应用发送删除、禁用或重置指令，防止有换机次数上限的 eSIM 报废。
-2. **严禁触碰未知 STK 菜单**：`v0.2.0` 的默认拒绝安全策略已在底层直接拦截 `0xD3`（Menu Selection，含 `LPAe Menu` `0xF1`）。
-3. **默认拒绝指令约束**：本仓库脚本只允许访问 `3F00`/`2F00`/`6F07` 和 USIM AID 的只读操作，以及标准 USAT/STK 事件与轮询指令；不直接修改 `EF_IMSI`，不执行 eSIM Profile 管理操作，未知 STK 指令默认回复 `0x30`（超出终端能力）。
+2. **严禁触碰未知 STK 菜单**：`v0.2.0` 的默认拒绝安全策略已在底层直接拦截所有 `0xD3`（Menu Selection，含 `LPAe Menu` `0xF1`）与 `0xD7`（Timer Expiration）。
+3. **默认拒绝与真实身份校验**：本仓库脚本只允许访问 `3F00`/`2F00`/`2FE2`/`6F07`/`6FAD` 和 USIM AID 的只读操作，以及标准 USAT/STK `0xD6`（仅 Location Status）和轮询指令；不直接修改 `EF_IMSI`，不执行 eSIM Profile 管理操作，未知/未实现 STK 指令（含 `TIMER MANAGEMENT` 与非 `0x00` 位置查询）默认回复 `0x30`（超出终端能力）。
+4. **局限说明**：`--timeout` 为 APDU 之间的协作式超时（无法强行中断已在底层阻塞的 `SCardTransmit`）；`--manage-vohive2` 仅限 Linux systemd。
 
 ---
 
@@ -107,16 +108,17 @@ sudo timeout 3 pcsc_scan -r
 请使用本仓库 [`switch_home_imsi.py`](./switch_home_imsi.py)（内含 `src/multi_imsi_switcher/` 安全校验、默认 IMSI 脱敏、幂等检测、严格退出码与结构化 JSON 输出）：
 
 ```bash
-# 1. 先只读检查当前 IMSI（不触发任何 STK 操作）
+# 1. 先只读检查当前 ICCID / IMSI / EF_AD（不触发任何 STK 操作；exit_code=0 仅表示检查成功）
 sudo python3 switch_home_imsi.py --inspect --json
 
-# 2. 执行 DITO (515-66) 切换（默认输出脱敏后的 IMSI 与目标 PLMN 验证结果）
+# 2. 执行 DITO (515-66) 切换（默认使用已实测通过的 compat 配置；输出脱敏 IMSI/ICCID）
 sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json
 
-# 3. 若需要查看详细 APDU 交互，或改用 v0.1 全量兼容 Terminal Profile：
-sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile compat --verbose
+# 3. 如需查看详细 APDU 交互：
+sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --verbose
 
-# 4. 若为其他未在 COMPATIBILITY.md 验证的运营商，需显式加 --allow-unverified：
+# 4. 试用严格按 ETSI TS 102 223 §5.2 编写的 scoped Profile 或其他未验证运营商，需显式加 --allow-unverified：
+# sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile scoped --allow-unverified --json
 # sudo python3 switch_home_imsi.py --mcc 234 --mnc 10 --allow-unverified --json
 ```
 
@@ -125,7 +127,7 @@ sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile compat --
 - `[FETCH] cmd=0x26 (PROVIDE LOCAL INFORMATION) qual=0x00` → 回传 `930715F56600010001`
 - `[FETCH] cmd=0x01 (REFRESH) qual=0x03` → 收到 `REFRESH` 指令
 - `Final IMSI  : 51566********** (PLMN=51566)`
-- `Target Verified: YES (target=51566)`，`exit_code=0`
+- `Final State: verified`、`Target Verified: YES`、`action_performed: true`、`exit_code=0`（若中途异常则 `final_imsi: null` 且 `final_state: "unknown"`）
 
 > 如希望一步完成停/启 VoHive2 并保证在 `Ctrl+C` 时恢复服务原状，也可直接加上 `--manage-vohive2`。
 

@@ -7,9 +7,13 @@ USIM_AID_PREFIX = [0xA0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02]
 ALLOWED_SELECT_FIDS = {
     (0x3F, 0x00),  # MF
     (0x2F, 0x00),  # EF_DIR
+    (0x2F, 0xE2),  # EF_ICCID
     (0x6F, 0x07),  # EF_IMSI
+    (0x6F, 0xAD),  # EF_AD
 }
-ALLOWED_ENVELOPE_TAGS = {0xD6, 0xD7}  # Event Download, Timer Expiration
+# Only Location Status Event Download (0xD6) is allowed; 0xD3 (Menu) and unused 0xD7 (Timer) are blocked.
+ALLOWED_ENVELOPE_TAGS = {0xD6}
+ALLOWED_LOCATION_STATUS_VALUES = {(0x00,), (0x01,), (0x02,)}
 
 
 class SafetyViolationError(RuntimeError):
@@ -33,17 +37,27 @@ def mask_imsi(imsi: str | None, visible_prefix_len: int = 5) -> str | None:
     return imsi[:visible_prefix_len] + "*" * (len(imsi) - visible_prefix_len)
 
 
+def mask_iccid(iccid: str | None, visible_prefix_len: int = 6) -> str | None:
+    """Mask subscriber ICCID while preserving issuer/carrier prefix."""
+    if iccid is None:
+        return None
+    if len(iccid) <= visible_prefix_len:
+        return "*" * len(iccid)
+    return iccid[:visible_prefix_len] + "*" * (len(iccid) - visible_prefix_len)
+
+
 def redact_hex_for_log(label: str, data: list[int], reveal_sensitive: bool = False) -> str:
-    """Redact sensitive card data (e.g. EF_IMSI raw bytes) unless explicitly enabled."""
+    """Redact sensitive card data (EF_IMSI / EF_ICCID raw bytes) unless explicitly enabled."""
     if not data:
         return "<empty>"
-    if not reveal_sensitive and "EF_IMSI" in label.upper():
+    upper = label.upper()
+    if not reveal_sensitive and ("EF_IMSI" in upper or "EF_ICCID" in upper):
         return f"<REDACTED:{len(data)} bytes>"
     return fmt_hex(data)
 
 
 def validate_apdu(apdu: list[int]) -> None:
-    """Validate an APDU against the strict default-deny structural allowlist."""
+    """Validate an APDU against the strict default-deny structural and semantic allowlist."""
     if not isinstance(apdu, list) or len(apdu) < 4:
         raise SafetyViolationError("Blocked malformed or too-short APDU.")
 
@@ -79,7 +93,7 @@ def validate_apdu(apdu: list[int]) -> None:
         raise SafetyViolationError(f"Blocked SELECT with disallowed P1/P2={p1:02X}/{p2:02X}.")
 
     if (cla, ins) == (0x00, 0xB0):  # READ BINARY
-        if len(apdu) != 5 or p1 != 0x00 or p2 != 0x00:
+        if len(apdu) != 5 or p1 != 0x00 or p2 != 0x00 or not (1 <= apdu[4] <= 32):
             raise SafetyViolationError("Blocked READ BINARY with disallowed parameters.")
         return
 
@@ -112,6 +126,19 @@ def validate_apdu(apdu: list[int]) -> None:
         lc = apdu[4]
         if lc < 12 or len(apdu) != 5 + lc:
             raise SafetyViolationError("Blocked TERMINAL RESPONSE with invalid Lc.")
+        try:
+            ctlvs = parse_ctlv(apdu[5:])
+        except MalformedTlvError as exc:
+            raise SafetyViolationError(f"Blocked malformed TERMINAL RESPONSE C-TLV: {exc}") from exc
+        cmd_details = find_all(ctlvs, 0x01)
+        dev_ids = find_all(ctlvs, 0x02)
+        results = find_all(ctlvs, 0x03)
+        if len(cmd_details) != 1 or len(cmd_details[0]) != 3:
+            raise SafetyViolationError("Blocked TERMINAL RESPONSE missing valid Command Details (0x01).")
+        if len(dev_ids) != 1 or dev_ids[0] != [0x82, 0x81]:
+            raise SafetyViolationError("Blocked TERMINAL RESPONSE with disallowed Device Identities (0x02).")
+        if len(results) != 1 or len(results[0]) < 1:
+            raise SafetyViolationError("Blocked TERMINAL RESPONSE missing Result (0x03).")
         return
 
     if (cla, ins) == (0x80, 0xC2):  # ENVELOPE
@@ -130,16 +157,21 @@ def validate_apdu(apdu: list[int]) -> None:
         outer_tag, outer_val = outer[0]
         if outer_tag not in ALLOWED_ENVELOPE_TAGS:
             raise SafetyViolationError(
-                f"Blocked ENVELOPE tag 0x{outer_tag:02X} (only D6/D7 allowed; D3 menu selection is forbidden)."
+                f"Blocked ENVELOPE tag 0x{outer_tag:02X} (only 0xD6 Event Download allowed)."
             )
-        if outer_tag == 0xD6:
-            try:
-                inner = parse_ctlv(outer_val)
-            except MalformedTlvError as exc:
-                raise SafetyViolationError(f"Blocked malformed ENVELOPE D6 body: {exc}") from exc
-            events = find_all(inner, 0x19)
-            if len(events) != 1 or events[0] != [0x03]:
-                raise SafetyViolationError("Blocked ENVELOPE Event Download for non-Location-Status event.")
+        try:
+            inner = parse_ctlv(outer_val)
+        except MalformedTlvError as exc:
+            raise SafetyViolationError(f"Blocked malformed ENVELOPE D6 body: {exc}") from exc
+        events = find_all(inner, 0x19)
+        dev_ids = find_all(inner, 0x02)
+        loc_statuses = find_all(inner, 0x1B)
+        if len(events) != 1 or events[0] != [0x03]:
+            raise SafetyViolationError("Blocked ENVELOPE Event Download for non-Location-Status event.")
+        if len(dev_ids) != 1 or dev_ids[0] != [0x82, 0x81]:
+            raise SafetyViolationError("Blocked ENVELOPE Event Download with disallowed Device Identities.")
+        if len(loc_statuses) != 1 or tuple(loc_statuses[0]) not in ALLOWED_LOCATION_STATUS_VALUES:
+            raise SafetyViolationError("Blocked ENVELOPE Event Download missing valid Location Status (0x1B).")
         return
 
     if (cla, ins) == (0x80, 0xF2):  # STATUS

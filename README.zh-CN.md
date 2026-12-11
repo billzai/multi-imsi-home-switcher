@@ -7,19 +7,24 @@
 
 ---
 
-## 项目简介
+## 适用范围、安全边界与已知限制
 
-Multi-IMSI 漫游卡（例如菲律宾 **DITO**，HOME PLMN `515-66`）在海外驻网后，卡内 Applet 会把 `EF_IMSI` 切换到漫游副身份（如 `204-04`）。插入纯 USB CCID 读卡器配合 **VoHive2** 使用时，由于没有手机基带驱动 USAT/STK 轮询，卡片会一直停留在漫游身份，导致 VoHive2 卡在 **「正在观察 VoWiFi HOME 身份」/「VoWiFi 身份准备失败」**。
-
-本工具通过 `PC/SC`（`pyscard`）发送标准 **3GPP TS 31.111 / ETSI TS 102 223** USAT/STK 指令（`TERMINAL PROFILE` → `ENVELOPE No Service` → `STATUS` 主动轮询 → `PROVIDE LOCAL INFORMATION` → `REFRESH`），诱导卡片自身将 `EF_IMSI` 切回归属地主身份——**不直接修改 `EF_IMSI` 文件，也不执行任何 eSIM Profile 管理操作**。
-
-> ⚠️ **重要区分**：SIM 卡切回 HOME IMSI 成功（`imsi_verified: true`）与 VoWiFi 注册成功（`vowifi_registered: null`）是两件独立的事。IMSI 恢复后，VoWiFi 能否注册仍取决于 VoHive2 配置、网络、ePDG 连通性与运营商权限。
+- **平台支持**：面向 **Linux / WSL2**（`pcscd` + `python3-pyscard`）。`--manage-vohive2` **仅支持 Linux systemd**；非 Linux 平台可正常查看 `--help` / `--version` 及运行离线测试，并会拒绝执行 `--manage-vohive2`。
+- **工具行为**：仅执行只读 USIM 文件操作（`3F00`、`2F00`、`2FE2` `EF_ICCID`、`6F07` `EF_IMSI`、`6FAD` `EF_AD`、USIM AID）以及标准 **3GPP TS 31.111 / ETSI TS 102 223** USAT/STK 指令（`TERMINAL PROFILE`、`ENVELOPE 0xD6 Location Status`、`STATUS`、`FETCH`、`TERMINAL RESPONSE`）。**不直接写入 `EF_IMSI`，也不执行任何 eSIM Profile 管理操作**。
+- **安全边界（不做过度承诺）**：
+  - 所有出站 APDU 经默认拒绝校验器（`src/multi_imsi_switcher/safety.py`）过滤，拦截 ISD-R（`A0000005591010...`）、`0xD3` 菜单选择、`0xD7` 定时器事件及未授权 FID/CLA-INS。
+  - SIM 卡内 Applet 为厂商私有实现，任何软件工具都无法保证对未知卡片“绝对零风险”；工具在切换前会核对 `EF_ICCID` 与 `EF_IMSI`，非目标已验证卡片或未验证运营商/Profile 默认只读，需显式 `--allow-unverified` 才允许执行切换。
+- **超时模型说明**：`--timeout` 属于**APDU 之间的协作式超时**（`timeout_model: "cooperative_between_apdus"`），超过截止时间后会中止后续步骤，但**无法强行打断已在底层阻塞的 PC/SC `SCardTransmit` 调用**。
+- **Terminal Profile 验证状态**：
+  - `compat`（默认）：已在实体 DITO 卡完成 `204-04 -> 515-66` 端到端切卡硬件验证。
+  - `scoped`：严格按 **ETSI TS 102 223 §5.2** 编码（Byte 1 `0x01`、Byte 2 `0x01`、Byte 3 `0xE8`、Byte 4 `0x40`、Byte 5 `0x11`、Bytes 6–20 `0x00`），仅通过 Mock PC/SC 测试，**尚未完成漫游到归属地的端到端真卡切换验证**（需 `--allow-unverified`）。
+- **SIM 恢复与 VoWiFi 注册分离**：`imsi_verified: true` 仅代表 `EF_IMSI` 已匹配目标 PLMN（且在可读出 `EF_AD` 时 MNC 位数一致）。`vowifi_registered` 恒为 `null`，VoWiFi 能否上线仍取决于 VoHive2、网络、ePDG 与运营商鉴权。
 
 ---
 
-## 🤖 AI Agent 执行提示词（支持 Claude Code / Codex / OpenCode / Hermes / Antigravity）
+## 🤖 AI Agent 执行提示词
 
-执行前请先阅读 [`AGENTS.md`](./AGENTS.md)。**不建议**直接从变动中的 `main` 分支拉取脚本并立刻以 `root` 运行；请优先下载固定版本号的 Release 并校验 `SHA256`，或在本地检出仓库审核代码后运行。
+执行前请先阅读 [`AGENTS.md`](./AGENTS.md)。请优先使用固定 Release 版本（校验 `sha256sum`）或本地审核过的仓库副本，不要直接将变动中的 `main` 脚本盲目管道给 `sudo python3`。
 
 ```text
 请严格遵循 https://github.com/billzai/multi-imsi-home-switcher 仓库中的 AGENTS.md（配套主程序 VoHive2: https://github.com/iniwex5/vohive-release），检测并恢复我当前 Linux / WSL2 USB CCID 读卡器内 Multi-IMSI 卡的 HOME IMSI（默认菲律宾 DITO：MCC=515, MNC=66；如我另有指定以我为准）。
@@ -33,31 +38,26 @@ Multi-IMSI 漫游卡（例如菲律宾 **DITO**，HOME PLMN `515-66`）在海外
 ### 执行步骤
 1. **检查与安装依赖**：确保已安装 `pcscd`、`pcsc-tools`、`python3-pyscard`。
 2. **前置只读检测**：
-   - 若正在运行 VoHive2，先获取确认或使用 `--manage-vohive2` 自动协调服务（会在异常或 Ctrl+C 时恢复服务原状）。
-   - 先运行 `sudo python3 switch_home_imsi.py --list-readers` 与 `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --inspect --json`。
-   - 若检测到多个读卡器，立即停下来让我明确指定 `--reader-index` 或 `--reader-name`。
-   - 若 `status == "already_home"`，直接安全退出并恢复服务，不发任何 STK 指令。
-3. **执行切换与校验退出码**：
-   - 运行 `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json`（若为未验证运营商，必须先经过我确认再加 `--allow-unverified`）。
-   - 必须检查 JSON 中 `exit_code == 0`、`imsi_verified == true` 且 **`final_plmn == "51566"`**（切勿把 `initial_plmn` 当结果；默认保持 IMSI 脱敏，不要传 `--show-raw-imsi`）。
-   - 若 `exit_code != 0`，立即如实报告失败状态与错误码，切勿假定成功并盲目重启 VoWiFi。
+   - 先运行 `sudo python3 switch_home_imsi.py --list-readers` 与 `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --inspect --json`（如 VoHive2 正在运行，需经我确认或使用 `--manage-vohive2`）。
+   - 注意：`--inspect` 或 `--dry-run` 返回 `exit_code=0` 仅代表只读检查成功（`action_performed: false`、`final_imsi: null`），**不代表**已完成 HOME 身份恢复。
+   - 若检测到多个读卡器或 `card_match == false`，立即停下来向我确认，不要盲目切卡。
+   - 若 `status == "already_home"` 且 `imsi_verified == true`，直接安全退出并恢复服务，不发任何 STK 指令。
+3. **执行切换与校验结果**：
+   - 运行 `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json`（若为未验证运营商、非 DITO 卡或 `scoped` Profile，必须先经我明确确认再加 `--allow-unverified`）。
+   - 必须检查 JSON 中 `exit_code == 0`、`action_performed == true`、`final_state == "verified"`、`imsi_verified == true` 且 **`final_plmn == "51566"`**（默认保持 IMSI/ICCID 脱敏，不要传 `--show-raw-imsi`）。
+   - 若发生异常、`exit_code != 0` 或 `final_state == "unknown"`（此时 `final_imsi` 为 `null`），立即如实报告失败，切勿假定成功。
 4. **恢复 VoHive2 并分别汇报状态**：
-   - 若手动恢复，按顺序执行：`sudo systemctl stop pcscd.service` → `sleep 1` → `sudo systemctl start vohive2.service` → `sleep 1` → 若因 `Wants=pcscd.service` 再次拉起则再执行一次 `sudo systemctl stop pcscd.service`。
-   - 验证 `vohive2.service` 为 `active`、`pcscd.service` 为 `inactive`；随后分别汇报「SIM HOME IMSI 恢复结果」与「VoHive2 服务状态」（注意 VoWiFi 是否注册成功需另行在 VoHive2 观察，不能混为一谈）。
+   - 若启用了 `--manage-vohive2`，必须确认 JSON 中 `service_restored == true`（内部会核对 `vohive2.service`、`pcscd.service`、`pcscd.socket` 全部回到原始状态）；如为 `false` 必须如实报告 `service_restore_error`。
+   - 分别汇报「SIM HOME IMSI 恢复结果」与「VoHive2 服务 / VoWiFi 注册状态」（两者不可混为一谈）。
 ```
 
 ---
 
-## 📦 关联主项目与从零部署：VoHive2
+## 📦 关联主项目与 VoHive2 部署要点
 
-### 1. 两个仓库的关系
-- **[`iniwex5/vohive-release`](https://github.com/iniwex5/vohive-release)**（主程序）：Rust 编写的 VoWiFi/IMS 网关单二进制（支持 Linux `amd64/arm64/armv7` 与 macOS Universal DMG），管理页默认 `https://localhost:7575`。官方仓库已声明原 Telegram 群已注销且群名已被抢注，请勿点击任何冒充官方群组的链接。
-- **`multi-imsi-home-switcher`**（本仓库）：仅在 Multi-IMSI 卡锁在漫游身份时临时执行一次切回 HOME 身份的工具；VoHive2 捕获到归属地 IMSI（`is_home: true`）后，日常仍由 VoHive2 独立运行。
-
-### 2. VoHive2 部署要点（Linux / WSL2）
-1. 从 [VoHive2 Releases](https://github.com/iniwex5/vohive-release/releases) 下载对应架构二进制并 `chmod +x`。
-2. **WSL2 直通 USB CCID 读卡器**：Windows 管理员 PowerShell 执行 `usbipd list` → `usbipd bind --busid <BUSID>` → `usbipd attach --wsl --busid <BUSID>`，然后在 WSL2 执行 `lsusb` 确认。
-3. **systemd 避坑**：VoHive2 通过 `usbfs` 直连读卡器，与 `pcscd` 互斥。编写 `vohive2.service` 时**不要**加 `Wants=pcscd.service`，避免启动时被 `pcscd` 抢占接口报 `Resource busy (os error 16)`。
+- **[`iniwex5/vohive-release`](https://github.com/iniwex5/vohive-release)**：VoWiFi/IMS 核心网关（支持 Linux `amd64/arm64/armv7` 与 macOS Universal DMG）。官方仓库首页已声明原 Telegram 交流群已注销且群名已被抢注，请仅从官方 Releases 下载。
+- **WSL2 直通**：Windows 管理员 PowerShell 执行 `usbipd list` → `usbipd bind --busid <BUSID>` → `usbipd attach --wsl --busid <BUSID>`，WSL2 内用 `lsusb` 确认。
+- **systemd 避坑**：VoHive2 通过 `usbfs` 直连读卡器，与 `pcscd` 互斥；编写 `/etc/systemd/system/vohive2.service` 时**不要**添加 `Wants=pcscd.service`，避免抢占报错 `Resource busy (os error 16)`。
 
 ---
 
@@ -67,20 +67,20 @@ Multi-IMSI 漫游卡（例如菲律宾 **DITO**，HOME PLMN `515-66`）在海外
 # 列出可用读卡器（多读卡器时必须显式指定）
 sudo python3 switch_home_imsi.py --list-readers
 
-# 只读检测当前 EF_IMSI，不发送 STK 指令
+# 只读检测 EF_ICCID / EF_IMSI / EF_AD（不发送 STK 指令）
 sudo python3 switch_home_imsi.py --inspect --json
 
 # 预览切换计划（dry-run）
-sudo python3 switch_home_imsi.py --dry-run
+sudo python3 switch_home_imsi.py --dry-run --json
 
-# 执行 DITO (515-66) HOME 身份恢复并输出结构化 JSON（默认脱敏 IMSI）
+# 执行 DITO (515-66) HOME 身份恢复（默认使用已实测的 compat 配置）
 sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json
 
-# 自动管理 vohive2.service / pcscd.service 并在退出或 Ctrl+C 时安全恢复原状
+# Linux systemd 下自动协调 vohive2.service / pcscd.service / pcscd.socket 状态
 sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --manage-vohive2 --json
 
-# 若默认精简 scoped Terminal Profile 未能唤醒某张卡片，可回退使用 v0.1 实测全量 compat 配置
-sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile compat --verbose
+# 试用符合 ETSI TS 102 223 §5.2 的 scoped Profile（实验性，需显式授权）
+sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile scoped --allow-unverified --json
 ```
 
 ---
@@ -88,7 +88,8 @@ sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile compat --
 ## 📄 文档与工程结构
 
 - [`DITO_Multi_IMSI_切回HOME身份教程.md`](./DITO_Multi_IMSI_切回HOME身份教程.md) — 五步唤醒原理、3GPP BCD 编码、实测 APDU 速查表
-- [`AGENTS.md`](./AGENTS.md) — AI Agent 执行规范与退出码定义
-- [`COMPATIBILITY.md`](./COMPATIBILITY.md) — 运营商兼容性矩阵（仅 DITO PH `515-66` 已实测通过）
-- [`SECURITY.md`](./SECURITY.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) / [`CHANGELOG.md`](./CHANGELOG.md) / [`LICENSE`](./LICENSE)
-- `src/multi_imsi_switcher/` 与 `tests/` — 模块化源码与 29 项 Mock PC/SC 自动化测试
+- [`AGENTS.md`](./AGENTS.md) — AI Agent 执行规范与退出码/JSON 字段定义
+- [`COMPATIBILITY.md`](./COMPATIBILITY.md) — 运营商与 Terminal Profile 兼容性矩阵
+- [`SECURITY.md`](./SECURITY.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) / [`CHANGELOG.md`](./CHANGELOG.md)
+- [`LICENSE`](./LICENSE) — MIT 许可证（待仓库所有者在合入 `main` 发布 `v0.2.0` 前最终确认）
+- `tests/` — 32 项 Mock PC/SC 与硬件轨迹回归测试（`pytest -v`）

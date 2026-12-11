@@ -1,15 +1,21 @@
-"""Optional, safe systemd service coordinator for VoHive2 and pcscd/pcscd.socket."""
+"""Optional, safe systemd service coordinator and cross-platform advisory locking."""
 
 from dataclasses import dataclass
-import fcntl
 import os
 import subprocess
+import sys
+import tempfile
 import time
 from typing import Callable
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms (e.g. Windows)
+    fcntl = None
+
 
 class ServiceCoordinationError(RuntimeError):
-    """Raised when systemd service coordination fails."""
+    """Raised when locking or systemd service coordination fails."""
 
 
 @dataclass
@@ -19,125 +25,203 @@ class ServiceSnapshot:
     pcscd_socket_active: bool
 
 
-def default_command_runner(cmd: list[str]) -> tuple[int, str, str]:
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+def default_lock_path() -> str:
+    """Choose a safe per-user or system runtime lock path."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0 and os.path.isdir("/run/lock"):
+        return "/run/lock/multi-imsi-home-switcher.lock"
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime and os.path.isdir(xdg_runtime):
+        return os.path.join(xdg_runtime, "multi-imsi-home-switcher.lock")
+    uid = os.getuid() if hasattr(os, "getuid") else "user"
+    return os.path.join(tempfile.gettempdir(), f"multi-imsi-home-switcher-{uid}.lock")
+
+
+class OperationLock:
+    """Non-blocking advisory file lock protecting smartcard state-changing operations."""
+
+    def __init__(self, lock_path: str | None = None) -> None:
+        self.lock_path = lock_path or default_lock_path()
+        self._fd: int | None = None
+
+    def acquire(self) -> None:
+        if os.path.islink(self.lock_path):
+            raise ServiceCoordinationError(f"Refusing symlink lock path: {self.lock_path}")
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(self.lock_path, flags, 0o600)
+        except OSError as exc:
+            raise ServiceCoordinationError(f"Cannot open lock file {self.lock_path}: {exc}") from exc
+
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                os.close(fd)
+                raise ServiceCoordinationError(
+                    "Another multi-imsi-home-switcher instance holds the operation lock."
+                ) from exc
+            except OSError as exc:
+                os.close(fd)
+                raise ServiceCoordinationError(f"Failed to lock {self.lock_path}: {exc}") from exc
+        self._fd = fd
+
+    def release(self) -> None:
+        if self._fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
+
+
+def default_command_runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+    """Run subprocess command with explicit timeout and error classification."""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", f"command_timeout after {timeout}s: {' '.join(cmd)}"
+    except FileNotFoundError:
+        return 127, "", f"command_not_found: {cmd[0]}"
+    except OSError as exc:
+        return 126, "", f"os_error: {exc}"
 
 
 class VoHiveServiceCoordinator:
-    """Safely coordinates stopping VoHive2, starting pcscd, and restoring original state.
+    """Safely coordinates stopping VoHive2, starting pcscd, and verifying full state restoration.
 
-    - Never edits user systemd unit files.
-    - Tracks original state of vohive2.service, pcscd.service, and pcscd.socket.
-    - Uses an advisory file lock to prevent concurrent reader access.
-    - Handles Wants=pcscd.service / pcscd.socket re-triggering on VoHive2 restart.
+    - Linux/systemd only; never edits user systemd unit files.
+    - Tracks original active state of vohive2.service, pcscd.service, and pcscd.socket.
+    - Verifies ALL three units match their original state after restore().
     """
 
     def __init__(
         self,
-        runner: Callable[[list[str]], tuple[int, str, str]] = default_command_runner,
+        runner: Callable[..., tuple[int, str, str]] = default_command_runner,
         sleep_fn: Callable[[float], None] = time.sleep,
-        lock_path: str = "/tmp/multi-imsi-home-switcher.lock",
         use_sudo: bool = False,
+        command_timeout: float = 10.0,
     ) -> None:
         self._runner = runner
         self._sleep = sleep_fn
-        self._lock_path = lock_path
         self._use_sudo = use_sudo
-        self._lock_fd: int | None = None
+        self._command_timeout = command_timeout
         self.snapshot: ServiceSnapshot | None = None
         self.restored: bool | None = None
+        self.restore_error: str | None = None
+
+    def _run_cmd(self, cmd: list[str]) -> tuple[int, str, str]:
+        try:
+            return self._runner(cmd, timeout=self._command_timeout)
+        except TypeError:
+            # Support test runners that only accept (cmd)
+            return self._runner(cmd)
 
     def _systemctl(self, *args: str) -> tuple[int, str, str]:
         cmd = (["sudo"] if self._use_sudo else []) + ["systemctl", *args]
-        return self._runner(cmd)
+        return self._run_cmd(cmd)
 
-    def _is_active(self, unit: str) -> bool:
-        rc, out, _ = self._runner(["systemctl", "is-active", unit])
-        return rc == 0 and out.strip() == "active"
-
-    def acquire_lock(self) -> None:
-        fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(fd)
-            raise ServiceCoordinationError("Another multi-imsi-home-switcher instance holds the lock.") from exc
-        self._lock_fd = fd
-
-    def release_lock(self) -> None:
-        if self._lock_fd is not None:
-            try:
-                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(self._lock_fd)
-                self._lock_fd = None
+    def _query_active(self, unit: str) -> tuple[bool, str | None]:
+        rc, out, err = self._run_cmd(["systemctl", "is-active", unit])
+        state = out.strip()
+        if rc == 124:
+            return False, f"query_timeout({unit}): {err}"
+        if rc in (126, 127):
+            return False, f"query_unavailable({unit}): {err}"
+        if state == "active" and rc == 0:
+            return True, None
+        if state in ("inactive", "dead", "failed", "activating", "deactivating", "unknown") or rc in (1, 3, 4):
+            return False, None
+        return False, f"query_error({unit}, rc={rc}, out={state!r}): {err}"
 
     def prepare_for_pcsc(self) -> ServiceSnapshot:
-        """Record current unit states, stop vohive2 if active, and ensure pcscd is active."""
-        self.acquire_lock()
+        """Record original unit states, stop vohive2 if active, and ensure pcscd is active."""
+        if not sys.platform.startswith("linux"):
+            raise ServiceCoordinationError("--manage-vohive2 is only supported on Linux with systemd.")
+
+        v_act, v_err = self._query_active("vohive2.service")
+        p_act, p_err = self._query_active("pcscd.service")
+        s_act, s_err = self._query_active("pcscd.socket")
+        for err in (v_err, p_err, s_err):
+            if err is not None:
+                raise ServiceCoordinationError(err)
+
         snap = ServiceSnapshot(
-            vohive2_active=self._is_active("vohive2.service"),
-            pcscd_service_active=self._is_active("pcscd.service"),
-            pcscd_socket_active=self._is_active("pcscd.socket"),
+            vohive2_active=v_act,
+            pcscd_service_active=p_act,
+            pcscd_socket_active=s_act,
         )
         self.snapshot = snap
 
         if snap.vohive2_active:
             rc, _, err = self._systemctl("stop", "vohive2.service")
             if rc != 0:
-                raise ServiceCoordinationError(f"Failed to stop vohive2.service: {err}")
+                raise ServiceCoordinationError(f"Failed to stop vohive2.service (rc={rc}): {err}")
             self._sleep(1.0)
 
         if not snap.pcscd_service_active:
             rc, _, err = self._systemctl("start", "pcscd.service")
             if rc != 0:
-                raise ServiceCoordinationError(f"Failed to start pcscd.service: {err}")
+                raise ServiceCoordinationError(f"Failed to start pcscd.service (rc={rc}): {err}")
             self._sleep(1.0)
 
         return snap
 
-    def restore(self) -> bool:
-        """Restore original vohive2 / pcscd state cleanly; returns True if verified."""
+    def _reconcile_unit(self, unit: str, desired_active: bool, errors: list[str]) -> None:
+        cur, q_err = self._query_active(unit)
+        if q_err is not None:
+            errors.append(q_err)
+            return
+        if cur == desired_active:
+            return
+        action = "start" if desired_active else "stop"
+        rc, _, err = self._systemctl(action, unit)
+        if rc != 0:
+            errors.append(f"{action} {unit} failed (rc={rc}): {err}")
+
+    def restore(self) -> tuple[bool, str | None]:
+        """Restore original state of vohive2.service, pcscd.service, and pcscd.socket and verify all three."""
         if self.snapshot is None:
-            self.release_lock()
-            return True
+            self.restored = True
+            self.restore_error = None
+            return True, None
 
         snap = self.snapshot
-        ok = True
-        try:
-            if snap.vohive2_active:
-                if not snap.pcscd_service_active:
-                    rc, _, _ = self._systemctl("stop", "pcscd.service")
-                    if rc != 0:
-                        ok = False
-                    self._sleep(1.0)
+        errors: list[str] = []
 
-                rc, _, _ = self._systemctl("start", "vohive2.service")
-                if rc != 0:
-                    ok = False
+        if snap.vohive2_active:
+            if not snap.pcscd_service_active:
+                self._reconcile_unit("pcscd.service", False, errors)
                 self._sleep(1.0)
+            self._reconcile_unit("vohive2.service", True, errors)
+            self._sleep(1.0)
+            # If vohive2.service Wants=pcscd.service or socket activation started pcscd, stop it once more
+            if not snap.pcscd_service_active:
+                self._reconcile_unit("pcscd.service", False, errors)
+            self._reconcile_unit("pcscd.socket", snap.pcscd_socket_active, errors)
+        else:
+            self._reconcile_unit("vohive2.service", False, errors)
+            self._reconcile_unit("pcscd.service", snap.pcscd_service_active, errors)
+            self._reconcile_unit("pcscd.socket", snap.pcscd_socket_active, errors)
 
-                # If vohive2.service has Wants=pcscd.service or socket activation triggered pcscd,
-                # stop pcscd.service once more so VoHive2 can claim USB usbfs exclusively.
-                if not snap.pcscd_service_active and self._is_active("pcscd.service"):
-                    rc, _, _ = self._systemctl("stop", "pcscd.service")
-                    if rc != 0:
-                        ok = False
+        # Final authoritative verification across ALL three units
+        final_checks = [
+            ("vohive2.service", snap.vohive2_active),
+            ("pcscd.service", snap.pcscd_service_active),
+            ("pcscd.socket", snap.pcscd_socket_active),
+        ]
+        for unit, expected in final_checks:
+            actual, q_err = self._query_active(unit)
+            if q_err is not None:
+                errors.append(q_err)
+            elif actual != expected:
+                errors.append(
+                    f"state_mismatch({unit}: expected={'active' if expected else 'inactive'}, "
+                    f"actual={'active' if actual else 'inactive'})"
+                )
 
-                if not self._is_active("vohive2.service"):
-                    ok = False
-            else:
-                if not snap.pcscd_service_active and self._is_active("pcscd.service"):
-                    rc, _, _ = self._systemctl("stop", "pcscd.service")
-                    if rc != 0:
-                        ok = False
-                if not snap.pcscd_socket_active and self._is_active("pcscd.socket"):
-                    rc, _, _ = self._systemctl("stop", "pcscd.socket")
-                    if rc != 0:
-                        ok = False
-        finally:
-            self.release_lock()
-
+        ok = len(errors) == 0
         self.restored = ok
-        return ok
+        self.restore_error = "; ".join(errors) if errors else None
+        return ok, self.restore_error

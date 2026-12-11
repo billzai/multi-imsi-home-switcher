@@ -81,7 +81,7 @@ sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json
 ---
 
 ## 6. Service Recovery Guarantee, Locking & Limits
-- If `--manage-vohive2` is used, `VoHiveServiceCoordinator` requires an unambiguous `active` (`rc=0`) or `inactive` (`rc=3`) baseline for `vohive2.service`, `pcscd.service`, and `pcscd.socket`. Unreliable states (`failed`, `activating`, `deactivating`, `unknown`, timeouts, or query failures) abort before mutating any service.
-- In `finally` (including on `Ctrl+C`), all three units are restored to their recorded baseline and re-queried (`service_restored: true/false`, or `null` if no snapshot was taken).
-- If `service_restored == false`, report `service_restore_error` verbatim and do not assume VoHive2 is healthy; note that restore failure does not overwrite an earlier non-zero protocol/reader error (`service_restore_error` and a warning are preserved alongside the original `status`/`exit_code`).
+- If `--manage-vohive2` is used (only after explicit user confirmation on Linux systemd), pre-flight `prepare_for_pcsc()` requires an unambiguous `active` (`rc=0`) or `inactive` (`rc=3`) baseline for `vohive2.service`, `pcscd.service`, and `pcscd.socket`. Unreliable pre-flight states (`failed`, `activating`, `deactivating`, `unknown`, timeouts, or query failures) abort before mutating any service.
+- Once a trusted snapshot exists, `finally` defers secondary `SIGINT`/`SIGTERM` signals until service restoration and lock release complete, performs bounded recovery (`restore()` waits once on transitional states and attempts `start`/`stop` even if a unit entered `failed`), and re-queries all three units afterward (`service_restored: true/false`, or `null` if no snapshot was taken).
+- Neither `restore()` exceptions nor restore failures overwrite an earlier non-zero protocol/reader error (`service_restore_error` and a warning are preserved alongside the original `status`/`exit_code`).
 - On Linux/WSL2, `OperationLock` (`fcntl.flock` with `O_NOFOLLOW` + regular-file/UID verification) protects `--inspect`, `--dry-run`, `switch`, and `--manage-vohive2` within the same privilege domain (`root` `/run/lock/...` vs per-user runtime lock).

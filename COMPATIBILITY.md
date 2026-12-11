@@ -17,20 +17,20 @@
 
 ---
 
-## Hardware Verification History vs. Current Branch Status
+## Hardware Verification History vs. Current Release Candidate (`0.2.0rc2`)
 
 - **Historical Hardware Baseline (earlier prototype & Round 1 commit `75b6ef1` on `feat/v0.2.0-hardening`)**:
   - **Host OS**: WSL2 (Ubuntu 24.04)
   - **Reader**: Generic EMV Smartcard Reader (`Alcor Link AK9563`) via `usbipd`
   - **Card / Profile**: DITO Multi-IMSI eSIM (`ICCID` prefix `896366`, 2-digit MNC)
   - **Gateway**: VoHive2 `v2.1.0` (Linux amd64 musl)
-  - **Verified Behavior on Historical Commits**:
+  - **Verified Behavior on Historical Commits (NOT re-run on `0.2.0rc2` yet)**:
     - Earlier prototype switched DITO `204-04 -> 515-66` via `compat` profile + `No Service` + `STATUS` -> `PROVIDE LOCAL INFORMATION` -> `REFRESH (01 03)` and restored VoHive2.
     - Round 1 commit `75b6ef1` verified `--manage-vohive2 --inspect --json` and `already_home` idempotency on an already-HOME card (`VoWiFi #1` online in `2043ms`).
-- **Pending Manual Hardware Verification on Latest `feat/v0.2.0-hardening` Commit (`v0.2.0-rc`)**:
-  - Mock PC/SC + hybrid simulated tests and GitHub Actions CI passed, **NOT real SIM card tests**.
-  1. Re-run `sudo python3 switch_home_imsi.py --manage-vohive2 --inspect --json` on physical DITO card to verify `EF_ICCID` (`2FE2`), `EF_AD` (`6FAD`), and strict 3-unit systemd snapshot/restore checks.
-  2. When a card naturally enters roaming (`204-04`), verify end-to-end `compat` regression on the latest commit and optionally test `--terminal-profile scoped --allow-unverified` separately.
+- **Pending Manual Hardware Verification on Current `0.2.0rc2` (`feat/v0.2.0-hardening`)**:
+  - Mock PC/SC + hybrid simulated tests (`tests/`) and GitHub Actions CI pass against **simulated connections only**, NOT physical SIM cards.
+  1. Re-run `sudo python3 switch_home_imsi.py --manage-vohive2 --inspect --json` on physical DITO card to verify `EF_ICCID` (`2FE2`), `EF_AD` (`6FAD`), `inspect_already_home` / `confirmed_by_ef_ad`, and 3-unit systemd restore checks on `0.2.0rc2`.
+  2. When a card naturally enters roaming (`204-04`), verify end-to-end `compat` regression on `0.2.0rc2` and optionally test `--terminal-profile scoped --allow-unverified` separately.
 
 ---
 

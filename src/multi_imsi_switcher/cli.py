@@ -414,35 +414,59 @@ def main(
             )
         exit_code = int(ExitCode.INTERRUPTED)
     finally:
-        # Release pyscard connection/context references before stopping pcscd.service
-        kwargs = None
-        conn = None
-        chosen = None
-        reader_list = None
-        gc.collect()
-        if coordinator is not None:
-            restored, restore_err = coordinator.restore()
-            if result is not None:
-                result.service_restored = restored
-                result.service_restore_error = restore_err
-                if restored is False:
-                    if exit_code == int(ExitCode.SUCCESS):
-                        result.status = "service_restore_failed"
-                        result.exit_code = ExitCode.SERVICE_ERROR
-                        exit_code = int(ExitCode.SERVICE_ERROR)
-                        if restore_err:
-                            result.error = restore_err
-                    else:
-                        if restore_err:
-                            warn = f"Service restore also failed: {restore_err}"
-                            if warn not in result.warnings:
-                                result.warnings.append(warn)
-        if op_lock is not None:
-            op_lock.release()
+        cleanup_signals: list[int] = []
+
+        def _defer_cleanup_signal(signum, _frame):
+            cleanup_signals.append(signum)
+
         if prev_sigint is not None:
-            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGINT, _defer_cleanup_signal)
         if prev_sigterm is not None:
-            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGTERM, _defer_cleanup_signal)
+
+        try:
+            # Release pyscard connection/context references before stopping pcscd.service
+            kwargs = None
+            conn = None
+            chosen = None
+            reader_list = None
+            gc.collect()
+            if coordinator is not None:
+                try:
+                    restored, restore_err = coordinator.restore()
+                except Exception as exc:
+                    restored, restore_err = False, f"restore_exception: {exc}"
+                if result is not None:
+                    result.service_restored = restored
+                    result.service_restore_error = restore_err
+                    if restored is False:
+                        if exit_code == int(ExitCode.SUCCESS):
+                            result.status = "service_restore_failed"
+                            result.exit_code = ExitCode.SERVICE_ERROR
+                            exit_code = int(ExitCode.SERVICE_ERROR)
+                            if restore_err:
+                                result.error = restore_err
+                        else:
+                            if restore_err:
+                                warn = f"Service restore also failed: {restore_err}"
+                                if warn not in result.warnings:
+                                    result.warnings.append(warn)
+            if op_lock is not None:
+                try:
+                    op_lock.release()
+                except Exception as exc:
+                    if result is not None:
+                        result.warnings.append(f"Lock release warning: {exc}")
+        finally:
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+
+        if cleanup_signals and result is not None:
+            warn = f"Deferred cleanup signals ({','.join(str(s) for s in cleanup_signals)}) until service restore/lock release finished."
+            if warn not in result.warnings:
+                result.warnings.append(warn)
 
     if result is not None:
         if args.json_output:

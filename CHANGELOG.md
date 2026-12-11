@@ -2,7 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.2.0-rc2] - 2026-12-11 (Audit Round 3 Final Hardening on `feat/v0.2.0-hardening`)
+## [0.2.0rc2] - 2026-12-11 (Round 4 Release Finalization on `feat/v0.2.0-hardening`)
+
+- Unified PEP 440 pre-release version string to `0.2.0rc2` across `pyproject.toml`, `__init__.py`, CLI `--version`, and `CHANGELOG.md`.
+- Distinguished systemd pre-flight snapshot checks from bounded recovery: `prepare_for_pcsc()` still aborts cleanly on `failed`/transitional/unreliable states, whereas `restore()` (once a trusted snapshot exists) waits once on transitional states and attempts a bounded `start`/`stop` even from `failed`/`unknown` states before running strict 3-unit verification.
+- Hardened `finally` cleanup in `cli.py` against secondary `SIGINT`/`SIGTERM` and exceptions inside `coordinator.restore()` or `op_lock.release()`, guaranteeing signal handler restoration, lock release, non-overwrite of original errors, and clean JSON output.
+- Synchronized `README.md`, `README.zh-CN.md`, `AGENTS.md`, and `COMPATIBILITY.md` for `inspect_prefix_matched`, `--manage-vohive2` authorization/usage, and strict separation of historical `compat` hardware verification vs. `0.2.0rc2` CI/mock validation.
+
+## [0.2.0-rc2-r3] - 2026-12-11 (Audit Round 3 Hardening on `feat/v0.2.0-hardening`)
 
 ### Semantics, Reliability & Validation
 - Separated `EF_AD`-verified HOME (`imsi_verified=true`, `final_state="verified"` / `already_home` / `inspect_already_home`) from prefix-only fallback when `EF_AD` is unavailable (`imsi_verified=false`, `final_state="prefix_matched"`, `status="prefix_matched"` / `inspect_prefix_matched`, `plmn_match_confidence="prefix_only_ambiguous"`).

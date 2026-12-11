@@ -38,15 +38,17 @@ Mandatory rules:
 
 Steps:
 1. Ensure `pcscd`, `pcsc-tools`, and `python3-pyscard` are installed.
-2. Run `sudo timeout 3 pcsc_scan -r` (if VoHive2 is running, use `--manage-vohive2` after user confirmation).
+2. Run `sudo timeout 3 pcsc_scan -r` (if VoHive2 is active, obtain explicit user authorization first and pass `--manage-vohive2`, which coordinates `vohive2.service` / `pcscd.service` / `pcscd.socket` without modifying unit files).
 3. Run read-only inspection first:
    `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --inspect --json`
-   Note: exit_code=0 on `--inspect` or `--dry-run` only means read-only execution succeeded (`action_performed: false`, `final_imsi: null`); it does NOT mean HOME recovery occurred.
-4. If `status` is `inspect_already_home`, `already_home`, or `prefix_matched` (`action_performed: false`), stop without switching (only treat `imsi_verified == true` as `EF_AD`-verified; report `prefix_matched` with its missing-`EF_AD` caveat). Otherwise run:
+   Note: `exit_code=0` on `--inspect` or `--dry-run` only means read-only execution succeeded (`action_performed: false`, `final_imsi: null`); it does NOT mean HOME recovery occurred.
+4. Check `status`:
+   - If `status == "inspect_already_home"`, `already_home`, or `prefix_matched` (`action_performed: false`): **stop without switching** (`already_home`/`inspect_already_home` are `EF_AD`-confirmed HOME).
+   - If `status == "inspect_prefix_matched"`: IMSI prefix matches target PLMN, **but `EF_AD` is unavailable** (`imsi_verified: false`, `plmn_match_confidence: "prefix_only_ambiguous"`). **Do NOT switch blindly**; verify `ef_ad_mnc_length` or ask the user before proceeding.
+   - Only proceed when `status == "inspect_roaming"` (after user confirmation if `card_match == false` or testing an unverified carrier/`scoped` profile with `--allow-unverified`):
    `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json`
-   (Only pass `--allow-unverified` if I explicitly approve testing an unverified carrier, mismatched card, or `scoped` profile.)
 5. Verify JSON output has `exit_code == 0`, `action_performed == true`, `final_state == "verified"`, `imsi_verified == true`, and `final_plmn == "51566"` (or report `prefix_matched` / failure / `unknown` accurately). Keep `final_imsi` masked.
-6. If services were stopped/restarted, verify `service_restored == true` (`vohive2.service` active, `pcscd.service` inactive) and report SIM recovery status and VoHive2/VoWiFi status separately.
+6. If `--manage-vohive2` stopped/restarted services, verify `service_restored == true` (all 3 units restored to original state) and report SIM recovery status and VoHive2/VoWiFi status separately.
 ```
 
 ---
@@ -96,4 +98,4 @@ sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile scoped --
 - [`COMPATIBILITY.md`](./COMPATIBILITY.md) — 运营商及 Terminal Profile 实测兼容性矩阵
 - [`SECURITY.md`](./SECURITY.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) / [`CHANGELOG.md`](./CHANGELOG.md)
 - [`LICENSE`](./LICENSE) — MIT License (awaiting final owner review before `v0.2.0` release merge)
-- `tests/` — 39 Mock PC/SC & hybrid simulated hardware-frame replay tests (`pytest -v`; CI passes against mocks, not physical SIMs)
+- `tests/` — 41 Mock PC/SC & hybrid simulated hardware-frame replay tests (`pytest -v`; CI passes against mocks, not physical SIMs)

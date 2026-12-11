@@ -1,6 +1,8 @@
 """CLI flags, multi-reader safety, platform limits, locking, JSON masking, and service restoration tests."""
 
 import json
+import os
+import signal
 
 import pytest
 
@@ -137,7 +139,7 @@ def test_non_linux_rejects_manage_vohive2_but_allows_help(capsys):
     with pytest.raises(SystemExit) as exc:
         cli_main(["--version"])
     assert exc.value.code == 0
-    assert "0.2.0" in capsys.readouterr().out
+    assert "0.2.0rc2" in capsys.readouterr().out
 
 
 def test_concurrent_operation_lock_conflict(tmp_path, capsys):
@@ -398,3 +400,144 @@ def test_operation_lock_covers_inspect_dry_run_and_rejects_symlink(tmp_path, cap
     link.symlink_to(target)
     with pytest.raises(ServiceCoordinationError, match="symlink"):
         OperationLock(str(link)).acquire()
+
+
+def test_restore_recovers_from_failed_and_transitional_states():
+    # Case 1: Trusted snapshot taken cleanly, then during restore vohive2.service is "failed"
+    # and pcscd.service is transiently "deactivating" -> bounded restore succeeds.
+    raw_states = {"vohive2.service": "active", "pcscd.service": "inactive", "pcscd.socket": "active"}
+    pcscd_queries = 0
+
+    def fake_runner_recover(cmd, timeout=10.0):
+        nonlocal pcscd_queries
+        if cmd[:2] == ["systemctl", "is-active"]:
+            unit = cmd[2]
+            st = raw_states[unit]
+            if unit == "pcscd.service" and st == "deactivating":
+                pcscd_queries += 1
+                if pcscd_queries >= 2:
+                    raw_states["pcscd.service"] = "inactive"
+                    st = "inactive"
+                return (3, st, "")
+            return (0 if st == "active" else 3, st, "")
+        if cmd[:2] == ["systemctl", "stop"]:
+            unit = cmd[2]
+            if unit == "vohive2.service":
+                # Simulate crash/failed state after stop before restore
+                raw_states[unit] = "failed"
+            else:
+                raw_states[unit] = "inactive"
+            return (0, "", "")
+        if cmd[:2] == ["systemctl", "start"]:
+            unit = cmd[2]
+            raw_states[unit] = "active"
+            if unit == "pcscd.service":
+                raw_states[unit] = "active"
+            return (0, "", "")
+        return (1, "", "unexpected")
+
+    coord = VoHiveServiceCoordinator(runner=fake_runner_recover, sleep_fn=lambda _: None)
+    coord.prepare_for_pcsc()
+    # Force transient deactivating state on pcscd.service right before restore()
+    raw_states["pcscd.service"] = "deactivating"
+    restored, err = coord.restore()
+    assert restored is True
+    assert err is None
+    assert raw_states == {"vohive2.service": "active", "pcscd.service": "inactive", "pcscd.socket": "active"}
+
+    # Case 2: Unit remains "failed" even after bounded start -> must report restored=False
+    bad_states = {"vohive2.service": "active", "pcscd.service": "inactive", "pcscd.socket": "active"}
+
+    def fake_runner_still_failed(cmd, timeout=10.0):
+        if cmd[:2] == ["systemctl", "is-active"]:
+            st = bad_states[cmd[2]]
+            return (0 if st == "active" else 3, st, "")
+        if cmd[:2] == ["systemctl", "stop"]:
+            bad_states[cmd[2]] = "failed" if cmd[2] == "vohive2.service" else "inactive"
+            return (0, "", "")
+        if cmd[:2] == ["systemctl", "start"]:
+            if cmd[2] == "vohive2.service":
+                return (1, "", "start failed")
+            bad_states[cmd[2]] = "active"
+            return (0, "", "")
+        return (0, "", "")
+
+    coord2 = VoHiveServiceCoordinator(runner=fake_runner_still_failed, sleep_fn=lambda _: None)
+    coord2.prepare_for_pcsc()
+    restored2, err2 = coord2.restore()
+    assert restored2 is False
+    assert err2 is not None and "vohive2.service" in err2
+
+
+def test_finally_cleanup_survives_restore_exception_and_second_signal(tmp_path, capsys):
+    # Case A: coordinator.restore() raises RuntimeError after protocol_error -> lock still freed,
+    # signal handlers restored, original exit_code=21 & error preserved, JSON emitted.
+    lock_a = str(tmp_path / "exc_restore.lock")
+
+    class ExplodingRestoreCoord(VoHiveServiceCoordinator):
+        def prepare_for_pcsc(self):
+            return None
+
+        def restore(self):
+            raise RuntimeError("dbus transport crashed")
+
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    r_bad = MockReader("Mock Reader", lambda: MockSmartCardConnection(truncate_fetch=True))
+    rc_a = cli_main(
+        ["--manage-vohive2", "--json"],
+        platform_name="linux",
+        get_readers_fn=lambda: [r_bad],
+        connect_fn=lambda rd: rd.createConnection(),
+        coordinator_factory=lambda: ExplodingRestoreCoord(),
+        lock_factory=lambda: OperationLock(lock_a),
+        sleep_fn=lambda _: None,
+    )
+    assert rc_a == int(ExitCode.PROTOCOL_ERROR)
+    assert signal.getsignal(signal.SIGINT) is prev_int
+    assert signal.getsignal(signal.SIGTERM) is prev_term
+    payload_a = json.loads(capsys.readouterr().out)
+    assert payload_a["status"] == "protocol_error"
+    assert payload_a["service_restored"] is False
+    assert "restore_exception: dbus transport crashed" in payload_a["service_restore_error"]
+    assert any("Service restore also failed" in w for w in payload_a["warnings"])
+    # Lock must be released cleanly so another holder can acquire it
+    verify_lock_a = OperationLock(lock_a)
+    verify_lock_a.acquire()
+    verify_lock_a.release()
+
+    # Case B: Second SIGINT arrives while coordinator.restore() is running -> deferred cleanly,
+    # restore finishes, lock released, signal handlers restored, JSON emitted.
+    lock_b = str(tmp_path / "second_sigint.lock")
+    restore_completed = False
+
+    class SecondSignalCoord(VoHiveServiceCoordinator):
+        def prepare_for_pcsc(self):
+            return None
+
+        def restore(self):
+            nonlocal restore_completed
+            os.kill(os.getpid(), signal.SIGINT)
+            restore_completed = True
+            return True, None
+
+    r_ok = MockReader("Mock Reader", lambda: MockSmartCardConnection(initial_imsi="515660000000001"))
+    rc_b = cli_main(
+        ["--manage-vohive2", "--json"],
+        platform_name="linux",
+        get_readers_fn=lambda: [r_ok],
+        connect_fn=lambda rd: rd.createConnection(),
+        coordinator_factory=lambda: SecondSignalCoord(),
+        lock_factory=lambda: OperationLock(lock_b),
+        sleep_fn=lambda _: None,
+    )
+    assert restore_completed is True
+    assert rc_b == int(ExitCode.SUCCESS)
+    assert signal.getsignal(signal.SIGINT) is prev_int
+    assert signal.getsignal(signal.SIGTERM) is prev_term
+    payload_b = json.loads(capsys.readouterr().out)
+    assert payload_b["service_restored"] is True
+    assert any("Deferred cleanup signals" in w for w in payload_b["warnings"])
+    verify_lock_b = OperationLock(lock_b)
+    verify_lock_b.acquire()
+    verify_lock_b.release()

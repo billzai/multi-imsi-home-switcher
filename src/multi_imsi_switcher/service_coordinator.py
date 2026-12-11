@@ -147,20 +147,24 @@ class VoHiveServiceCoordinator:
         cmd = (["sudo"] if self._use_sudo else []) + ["systemctl", *args]
         return self._run_cmd(cmd)
 
-    def _query_active(self, unit: str) -> tuple[bool | None, str | None]:
+    def _query_unit_state(self, unit: str) -> tuple[bool | None, str, str | None]:
         rc, out, err = self._run_cmd(["systemctl", "is-active", unit])
         state = out.strip()
         if rc == 124:
-            return None, f"query_timeout({unit}): {err}"
+            return None, state or "timeout", f"query_timeout({unit}): {err}"
         if rc in (126, 127):
-            return None, f"query_unavailable({unit}): {err}"
+            return None, state or "unavailable", f"query_unavailable({unit}): {err}"
         if state == "active" and rc == 0:
-            return True, None
+            return True, state, None
         if state == "inactive" and rc == 3:
-            return False, None
+            return False, state, None
         if state in ("failed", "activating", "deactivating", "reloading", "unknown"):
-            return None, f"unreliable_unit_state({unit}, rc={rc}, state={state!r}): {err}"
-        return None, f"query_error({unit}, rc={rc}, state={state!r}): {err}"
+            return None, state, f"unreliable_unit_state({unit}, rc={rc}, state={state!r}): {err}"
+        return None, state or "error", f"query_error({unit}, rc={rc}, state={state!r}): {err}"
+
+    def _query_active(self, unit: str) -> tuple[bool | None, str | None]:
+        active, _, err = self._query_unit_state(unit)
+        return active, err
 
     def prepare_for_pcsc(self) -> ServiceSnapshot:
         """Record original unit states, stop vohive2 if active, and ensure pcscd is active."""
@@ -199,12 +203,18 @@ class VoHiveServiceCoordinator:
         return snap
 
     def _reconcile_unit(self, unit: str, desired_active: bool, errors: list[str]) -> None:
-        cur, q_err = self._query_active(unit)
-        if q_err is not None or cur is None:
-            errors.append(q_err or f"unreliable_unit_state({unit})")
+        cur, raw_state, q_err = self._query_unit_state(unit)
+        if cur == desired_active and q_err is None:
             return
-        if cur == desired_active:
+        if raw_state in ("activating", "deactivating", "reloading"):
+            self._sleep(1.0)
+            cur, raw_state, q_err = self._query_unit_state(unit)
+            if cur == desired_active and q_err is None:
+                return
+        if q_err is not None and (q_err.startswith("query_timeout") or q_err.startswith("query_unavailable")):
+            errors.append(q_err)
             return
+        # Trusted snapshot already exists: attempt one bounded start/stop even if failed/transitional
         action = "start" if desired_active else "stop"
         rc, _, err = self._systemctl(action, unit)
         if rc != 0:
@@ -242,7 +252,10 @@ class VoHiveServiceCoordinator:
             ("pcscd.socket", snap.pcscd_socket_active),
         ]
         for unit, expected in final_checks:
-            actual, q_err = self._query_active(unit)
+            actual, raw_state, q_err = self._query_unit_state(unit)
+            if raw_state in ("activating", "deactivating", "reloading"):
+                self._sleep(1.0)
+                actual, raw_state, q_err = self._query_unit_state(unit)
             if q_err is not None:
                 errors.append(q_err)
             elif actual != expected:

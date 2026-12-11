@@ -37,13 +37,16 @@
 
 ### 执行步骤
 1. **检查与安装依赖**：确保已安装 `pcscd`、`pcsc-tools`、`python3-pyscard`。
-2. **前置只读检测**：
-   - 先运行 `sudo python3 switch_home_imsi.py --list-readers` 与 `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --inspect --json`（如 VoHive2 正在运行，需经我确认或使用 `--manage-vohive2`）。
+2. **前置只读检测（先确认服务权限）**：
+   - 如 VoHive2 正在运行，必须先经我明确确认后再使用 `--manage-vohive2`（仅协调 `vohive2.service` / `pcscd.service` / `pcscd.socket` 启停与还原，绝不修改 unit 文件）。
+   - 先运行 `sudo python3 switch_home_imsi.py --list-readers` 与 `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --inspect --json`（按需加 `--manage-vohive2`）。
    - 注意：`--inspect` 或 `--dry-run` 返回 `exit_code=0` 仅代表只读检查成功（`action_performed: false`、`final_imsi: null`），**不代表**已完成 HOME 身份恢复。
    - 若检测到多个读卡器或 `card_match == false`，立即停下来向我确认，不要盲目切卡。
-   - 若 `status` 为 `inspect_already_home`、`already_home` 或 `prefix_matched`（`action_performed: false`），直接停止切卡并恢复服务，不发任何 STK 指令（注意仅 `imsi_verified == true` 代表含 `EF_AD` 的完全校验，`prefix_matched` 需如实提示缺失 `EF_AD` 限制）。仅当处于漫游态时继续：
+   - 若 `status` 为 `inspect_already_home`、`already_home` 或 `prefix_matched`（`action_performed: false`）：直接停止切卡并恢复服务，不发任何 STK 指令（仅 `imsi_verified == true` 代表含 `EF_AD` 的完全校验）。
+   - 若 `status == "inspect_prefix_matched"`（`imsi_verified: false`、`plmn_match_confidence: "prefix_only_ambiguous"`）：IMSI 前缀匹配但缺少 `EF_AD` 校验，**禁止盲目执行切换**，先向我报告等待决定。
+   - 仅当 `status == "inspect_roaming"` 时继续：
 3. **执行切换与校验结果**：
-   - 运行 `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json`（若为未验证运营商、非 DITO 卡或 `scoped` Profile，必须先经我明确确认再加 `--allow-unverified`）。
+   - 运行 `sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json`（如经我确认启用服务协调则加 `--manage-vohive2`；若为未验证运营商、非 DITO 卡或 `scoped` Profile，必须先经我明确确认再加 `--allow-unverified`）。
    - 必须检查 JSON 中 `exit_code == 0`、`action_performed == true`、`final_state == "verified"`、`imsi_verified == true` 且 **`final_plmn == "51566"`**（若为 `prefix_matched`、`exit_code != 0` 或 `final_state == "unknown"`，须如实报告；默认保持 IMSI/ICCID 脱敏，不要传 `--show-raw-imsi`）。
 4. **恢复 VoHive2 并分别汇报状态**：
    - 若启用了 `--manage-vohive2`，必须确认 JSON 中 `service_restored == true`（内部会核对 `vohive2.service`、`pcscd.service`、`pcscd.socket` 全部回到原始状态）；如为 `false` 必须如实报告 `service_restore_error`。
@@ -91,4 +94,4 @@ sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile scoped --
 - [`COMPATIBILITY.md`](./COMPATIBILITY.md) — 运营商与 Terminal Profile 兼容性矩阵
 - [`SECURITY.md`](./SECURITY.md) / [`CONTRIBUTING.md`](./CONTRIBUTING.md) / [`CHANGELOG.md`](./CHANGELOG.md)
 - [`LICENSE`](./LICENSE) — MIT 许可证（待仓库所有者在合入 `main` 发布 `v0.2.0` 前最终确认）
-- `tests/` — 39 项 Mock PC/SC 与混合模拟硬件帧回归测试（`pytest -v`；CI 仅验证模拟环境，不代表实体 SIM 卡测试）
+- `tests/` — 41 项 Mock PC/SC 与混合模拟硬件帧回归测试（`pytest -v`；CI 仅验证模拟环境，不代表实体 SIM 卡测试）

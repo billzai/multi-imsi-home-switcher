@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "multi-imsi-home-switcher"
-version = "0.2.0"
+version = "0.2.0rc2"
 description = "A safety-focused diagnostic and HOME IMSI recovery tool for Multi-IMSI SIM/eSIM cards and PC/SC-based VoWiFi gateways."
 readme = "README.md"
 license = { text = "MIT" }

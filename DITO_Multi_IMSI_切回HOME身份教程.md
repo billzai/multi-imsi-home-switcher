@@ -3,7 +3,7 @@
 > **关联主项目（VoHive2）**：[`iniwex5/vohive-release`](https://github.com/iniwex5/vohive-release)（[Releases 下载页](https://github.com/iniwex5/vohive-release/releases)）  
 > **适用场景**：将支持 Multi-IMSI（多号切换）的海外 eSIM / SIM 卡插入 USB CCID 读卡器配合 VoHive2 使用时，卡片因此前在海外漫游而锁在漫游副 IMSI（例如 Vodafone NL `204-04`），导致 VoHive2 持续卡在 **「正在观察 VoWiFi HOME 身份」 / 「VoWiFi 身份准备失败」**。
 >
-> **核心思路**：不依赖实体手机基带，直接在 Linux / WSL2 中通过 `pcscd` + `pyscard` 发送标准 **3GPP TS 31.111 / ETSI TS 102 223** USAT/STK 指令，唤醒卡内 Applet 并将 `EF_IMSI` 无损切回归属地主身份（例如 DITO `515-66`）。
+> **核心思路**：不依赖实体手机基带，直接在 Linux / WSL2 中通过 `pcscd` + `pyscard` 发送标准 **3GPP TS 31.111 / ETSI TS 102 223** USAT/STK 指令，唤醒卡内 Applet 使其自行切换身份——**不直接修改 `EF_IMSI` 文件，也不执行任何 eSIM Profile 管理操作**。
 
 ---
 
@@ -78,8 +78,8 @@
 ## 三、⚠️ 安全红线（操作前必读）
 
 1. **严禁触碰 ISD-R（`A0000005591010FFFFFFFF8900000100`）**：切勿向 eUICC 管理应用发送删除、禁用或重置指令，防止有换机次数上限的 eSIM 报废。
-2. **严禁盲点未知 STK 菜单**：若卡片下发 `SET UP MENU` 中包含 `LPAe Menu`（如 Item ID `0xF1`），绝对不要触发它。
-3. **白名单指令约束**：本仓库脚本只使用标准 USIM 读操作（`00 A4` / `00 B0` / `00 B2` / `00 C0`）与标准 USAT/STK 指令（`80 10` / `80 12` / `80 14` / `80 C2` / `80 F2`），完全无损。
+2. **严禁触碰未知 STK 菜单**：`v0.2.0` 的默认拒绝安全策略已在底层直接拦截 `0xD3`（Menu Selection，含 `LPAe Menu` `0xF1`）。
+3. **默认拒绝指令约束**：本仓库脚本只允许访问 `3F00`/`2F00`/`6F07` 和 USIM AID 的只读操作，以及标准 USAT/STK 事件与轮询指令；不直接修改 `EF_IMSI`，不执行 eSIM Profile 管理操作，未知 STK 指令默认回复 `0x30`（超出终端能力）。
 
 ---
 
@@ -102,24 +102,32 @@ sudo timeout 3 pcsc_scan -r
 # 正常输出示例：0: Alcor Link AK9563 00 00
 ```
 
-### 第 2 步：运行切号脚本
+### 第 2 步：运行切号脚本（`v0.2.0`）
 
-直接下载并运行本仓库的 [`switch_home_imsi.py`](./switch_home_imsi.py)：
+请使用本仓库 [`switch_home_imsi.py`](./switch_home_imsi.py)（内含 `src/multi_imsi_switcher/` 安全校验、默认 IMSI 脱敏、幂等检测、严格退出码与结构化 JSON 输出）：
 
 ```bash
-# 默认目标为菲律宾 DITO (MCC=515, MNC=66)
-sudo python3 switch_home_imsi.py --verbose
+# 1. 先只读检查当前 IMSI（不触发任何 STK 操作）
+sudo python3 switch_home_imsi.py --inspect --json
 
-# 若为其他运营商 Multi-IMSI 卡，可指定 MCC/MNC：
-# sudo python3 switch_home_imsi.py --mcc 234 --mnc 10 --verbose
+# 2. 执行 DITO (515-66) 切换（默认输出脱敏后的 IMSI 与目标 PLMN 验证结果）
+sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --json
+
+# 3. 若需要查看详细 APDU 交互，或改用 v0.1 全量兼容 Terminal Profile：
+sudo python3 switch_home_imsi.py --mcc 515 --mnc 66 --terminal-profile compat --verbose
+
+# 4. 若为其他未在 COMPATIBILITY.md 验证的运营商，需显式加 --allow-unverified：
+# sudo python3 switch_home_imsi.py --mcc 234 --mnc 10 --allow-unverified --json
 ```
 
-预期输出中会看到：
-- `Initial IMSI: 20404xxxxxxxxxx (PLMN=20404)`
+预期输出中会看到（默认脱敏保护）：
+- `Initial IMSI: 20404********** (PLMN=20404)`
 - `[FETCH] cmd=0x26 (PROVIDE LOCAL INFORMATION) qual=0x00` → 回传 `930715F56600010001`
 - `[FETCH] cmd=0x01 (REFRESH) qual=0x03` → 收到 `REFRESH` 指令
-- `Final IMSI  : 51566xxxxxxxxxx (PLMN=51566)`
-- `SUCCESS: IMSI switched!`
+- `Final IMSI  : 51566********** (PLMN=51566)`
+- `Target Verified: YES (target=51566)`，`exit_code=0`
+
+> 如希望一步完成停/启 VoHive2 并保证在 `Ctrl+C` 时恢复服务原状，也可直接加上 `--manage-vohive2`。
 
 ### 第 3 步：释放 PC/SC 并恢复 VoHive2（避坑指南）
 
